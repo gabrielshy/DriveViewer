@@ -28,3 +28,9 @@ Design consequences for the M2 plan:
 - Parallel extraction with a small pool (4 to 8 threads) so USB latency overlaps; measure and tune on the real drive.
 - Cache on the laptop keyed by drive serial, relative path, size and mtime, so a known drive shows every preview on the first frame with zero drive reads.
 - Target to measure in M2 acceptance: on a cold first plug-in of the 4 TB drive, every shelf's six picks visible within 5 seconds; on a later plug-in, within the first frame.
+
+## Milestone 4 additions (from Francis, 2026-11-09)
+- Duplicate detection: tier 1 same size and name (instant, from the tree); tier 2 same size, different name, verified by BLAKE3 of first and last 1 MiB plus size, run on the worker pool after previews, stored in the cache. Optional full hash on demand.
+- Reclaim list on the Storage screen: groups by bytes recoverable, project copy vs dump copy marked, Open in Explorer per copy. The app never deletes.
+- Housekeeping flags: empty folders, orphan Sony sidecar XML/THM, loose files outside projects, projects with RAW but no edits.
+- Update the Storage artboard on the design canvas with a Reclaim panel when planning M4.

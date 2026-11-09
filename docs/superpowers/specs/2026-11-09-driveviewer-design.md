@@ -18,13 +18,14 @@ Built with Rune (https://github.com/anomalyco/rune), a pre-release Rust GPU-rend
 - Show every project folder as a contact sheet of six previews with counts, size and date, grouped into shelves per top-level folder, with one shelf set per connected drive.
 - Star photos and videos. Starred items lead their folder's contact sheet.
 - Show a storage map of each drive by folder and project, sized by bytes, and point out card-dump days that share a date with a project folder.
+- Find duplicate files across the drive and show how many bytes each duplicate group would free, with the project copy and the dump copy told apart. Flag housekeeping items the scan already knows: empty folders, orphan sidecar files, loose files outside any project, projects with RAW but no edits.
 - Find photos by color across every connected drive, collect picks into a tray, and drag the tray or any single photo into Canva, Photoshop, DaVinci Resolve, Lightroom or Explorer.
 - Handle several drives at once: SSD, SD card, CFexpress.
 - Feel fast at all times. The UI thread never waits on disk.
 
 ## 3. Non-goals
 
-- Editing, rating beyond a single star, tagging, renaming, moving or deleting files.
+- Editing, rating beyond a single star, tagging, renaming, moving or deleting files. Duplicate detection reports; the user deletes in Explorer.
 - Full RAW decoding. Previews come from the JPEG embedded in each ARW.
 - In-app video playback. Rune has none on Windows. Videos open in the default player.
 - Cloud sync, sharing, or multi-user anything.
@@ -122,6 +123,15 @@ driveviewer/
 - Fonts registered from `assets/fonts` with `families: ("IBM Plex Sans", "IBM Plex Mono")`, `'tnum' 1` for numeric columns.
 - Headless snapshots via Rune's `--snap` and `--tree` flags are the UI test surface.
 
+### 6.8 dv-dupes (added 2026-11-09)
+
+- Tier 1, instant: groups of files with equal size and equal file name anywhere on the drive, from the scan tree alone. No reads.
+- Tier 2, verified: files with equal size but different names are candidates; each candidate's first and last 1 MiB are hashed with BLAKE3 together with its size. Equal hashes mean a duplicate for photos and video in practice. About 2 MiB of reading per candidate, run on the preview worker pool at `Rest` priority after previews, results stored in the cache (`hashes(drive_serial, rel_path, size, modified_ns, head_tail_hash)`).
+- Optional full-content hash on demand for one group, from the Storage screen.
+- Output: `DupGroup { bytes_each, files: Vec<(bucket, rel_path)>, reclaimable: bytes_each * (files.len() - 1) }`, sorted by `reclaimable` descending. A group marks which copy sits under a project folder and which under Dump.
+- Housekeeping flags, pure functions over the tree: `empty_folders`, `orphan_sidecars` (XML or THM whose media file is missing), `loose_files` (bucket or drive root), `raw_without_edits` (a project with RAW and zero JPG).
+- The Storage screen gains a Reclaim list: duplicate groups by bytes recoverable with Open in Explorer on each copy, and a Housekeeping list. The app never deletes.
+
 ## 7. Data flow
 
 1. App starts hidden. `dv-drives` enumerates volumes. Known serials load their tree from `dv-cache` immediately.
@@ -166,7 +176,7 @@ driveviewer/
 1. **Shell and scan.** Rune window with the rail and Library, real folder names, counts and sizes from a connected drive, no thumbnails. Custom title bar, fonts, dark theme.
 2. **Previews and cache.** ARW and JPG thumbnails, SQLite cache, contact sheets filling in, incremental rescan.
 3. **Project and stars.** Project screen with groups, starring, picks leading the contact sheet.
-4. **Storage.** Treemap by folder and project, dump-overlap list, "Compare" that lists matching file names between a dump day and its project.
+4. **Storage.** Treemap by folder and project, dump-overlap list, "Compare" that lists matching file names between a dump day and its project. Duplicate detection (tier 1 and tier 2) with the Reclaim list, and the Housekeeping flags.
 5. **Colors, tray and drag-out.** Color extraction, the Colors screen with the collage tray, OLE drag-out, Copy paths.
 6. **Background and multiple drives.** Tray icon, hidden start, raise on arrival, several drives as separate shelf sets, Start-with-Windows setting, MP4 first frames when ffmpeg exists.
 
