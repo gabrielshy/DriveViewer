@@ -1,3 +1,5 @@
 target/
 *.sqlite
+*.png
+!docs/snapshots/*.png
 .superpowers/

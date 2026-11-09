@@ -1,0 +1,15 @@
+[package]
+name = "dv-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "driveviewer"
+path = "src/main.rs"
+
+[dependencies]
+rune = { workspace = true }
