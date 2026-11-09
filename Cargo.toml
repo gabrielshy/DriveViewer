@@ -18,3 +18,8 @@ directories = "6"
 [profile.release]
 opt-level = 3
 debug = false
+
+# Dev builds keep our own crates quick to compile but optimize dependencies, so JPEG decoding
+# in `cargo run` is close to release speed (measured: 135 ms vs 6 s per 20 MB JPG otherwise).
+[profile.dev.package."*"]
+opt-level = 3
