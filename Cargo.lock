@@ -743,10 +743,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "dv-cache"
+version = "0.1.0"
+
+[[package]]
 name = "dv-drives"
 version = "0.1.0"
 dependencies = [
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "dv-preview"
+version = "0.1.0"
+dependencies = [
+ "image",
+ "tempfile",
 ]
 
 [[package]]
