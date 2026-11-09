@@ -1,0 +1,79 @@
+use dv_app::{State, fixture, view};
+use rune::{Env, Runtime};
+
+fn runtime() -> Runtime<State> {
+    let mut s = State::default();
+    fixture(&mut s);
+    let mut rt = Runtime::new(s, view, (1440.0, 900.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt
+}
+
+fn text_present(rt: &Runtime<State>, needle: &str) -> bool {
+    rt.elements()
+        .iter()
+        .any(|e| e.text.as_deref() == Some(needle))
+}
+
+#[test]
+fn the_shell_has_a_title_band_a_rail_and_content() {
+    let rt = runtime();
+    assert!(rt.find("titlebar").is_some());
+    assert!(rt.find("rail").is_some());
+    assert!(rt.find("content").is_some());
+    let (rail, _) = rt.presented("rail").unwrap();
+    assert!(
+        (rail[2] - 240.0).abs() < 1.0,
+        "rail is 240 wide, got {}",
+        rail[2]
+    );
+}
+
+#[test]
+fn the_rail_names_the_drive_and_its_capacity() {
+    let rt = runtime();
+    assert!(rt.find("drive-F").is_some());
+    assert!(text_present(&rt, "Studio SSD"));
+    assert!(text_present(&rt, "1.27 TB used"));
+    assert!(text_present(&rt, "2.43 TB free"));
+    assert!(rt.find("nav-library").is_some());
+}
+
+#[test]
+fn every_bucket_is_a_shelf_and_every_project_is_a_card() {
+    let rt = runtime();
+    assert!(rt.find("shelf-Client Work").is_some());
+    assert!(rt.find("shelf-Gym").is_some());
+    assert!(rt.find("card-2026.10.24 Dance Night").is_some());
+    assert!(rt.find("card-Gym Edit Footage").is_some());
+}
+
+#[test]
+fn cards_show_a_clean_name_date_counts_and_size() {
+    let rt = runtime();
+    assert!(
+        text_present(&rt, "Dance Night"),
+        "date prefix stripped from the card name"
+    );
+    assert!(text_present(&rt, "Oct 24, 2026"));
+    assert!(text_present(&rt, "3,364 ARW"));
+    assert!(text_present(&rt, "71 JPG"));
+    assert!(text_present(&rt, "25 MP4"));
+    assert!(text_present(&rt, "190 GB"));
+    assert!(text_present(&rt, "Gym Edit Footage"));
+    assert!(text_present(&rt, "No date"));
+}
+
+#[test]
+fn shelf_headers_summarize_their_bucket() {
+    let rt = runtime();
+    assert!(text_present(&rt, "6 projects · 317 GB"));
+    assert!(text_present(&rt, "3 projects · 49 GB"));
+}
+
+#[test]
+fn an_empty_state_says_so_instead_of_drawing_nothing() {
+    let mut rt = Runtime::new(State::default(), view, (1440.0, 900.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    assert!(text_present(&rt, "No drives to show"));
+}
