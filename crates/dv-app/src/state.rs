@@ -1,9 +1,26 @@
-use std::path::PathBuf;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver};
 
+use dv_cache::Cache;
 use dv_drives::Drive;
-use dv_scan::{Bucket, Date, Progress, Project, ScanMsg, Stats, Tree, scan_in_background};
-use rune::{Tx, Waker};
+use dv_scan::{
+    Bucket, Date, FileEntry, FileKind, PICKS, Progress, Project, ScanMsg, Stats, Tree,
+    contact_sheet_picks, scan_in_background,
+};
+use rune::{Image, ImageCache, Tx, Waker};
+
+use crate::previews::{Pipeline, PreviewJob, PreviewMsg, Tier};
+
+/// Preview worker threads. Measured on the real drive: 8 readers reach about 750 ARW
+/// previews a second; decode is the limit after that.
+pub const PREVIEW_WORKERS: usize = 8;
+
+pub enum ThumbState {
+    Pending,
+    Ready(Image),
+    Failed,
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ScanStatus {
@@ -23,10 +40,26 @@ pub struct DriveView {
 #[derive(Default)]
 pub struct State {
     pub drives: Vec<DriveView>,
+    /// Picked files per `(serial, project path)`, in display order.
+    pub picks: HashMap<(u32, PathBuf), Vec<PathBuf>>,
+    /// Tile state per `(serial, rel_path)`.
+    pub thumbs: HashMap<(u32, PathBuf), ThumbState>,
+    /// Starred files by rel_path. Empty until Milestone 3.
+    pub stars: HashSet<PathBuf>,
     rx: Option<Receiver<(u32, ScanMsg)>>,
+    prx: Option<Receiver<PreviewMsg>>,
+    pipeline: Option<Pipeline>,
+    images: Option<ImageCache>,
 }
 
 impl State {
+    pub fn thumb(&self, serial: u32, rel: &Path) -> Option<&Image> {
+        match self.thumbs.get(&(serial, rel.to_path_buf())) {
+            Some(ThumbState::Ready(img)) => Some(img),
+            _ => None,
+        }
+    }
+
     pub fn total_files(&self) -> u64 {
         self.drives
             .iter()
@@ -43,6 +76,19 @@ impl State {
 /// Runs once, before the first frame. Lists drives and starts one scan per drive. Messages
 /// carry the drive's serial so one channel serves every scan.
 pub fn setup(s: &mut State, wake: Waker) {
+    s.images = Some(ImageCache::new(wake.clone()));
+    let (ptx, prx) = mpsc::channel::<PreviewMsg>();
+    s.prx = Some(prx);
+    let cache_dir = Cache::default_dir().unwrap_or_else(|| {
+        eprintln!("dv: no local data directory; previews will not be cached");
+        std::env::temp_dir().join("DriveViewer")
+    });
+    s.pipeline = Some(Pipeline::start(
+        cache_dir,
+        PREVIEW_WORKERS,
+        ptx,
+        wake.clone(),
+    ));
     // A scene (e.g. fixture) already populated the state; skip real drive enumeration.
     if !s.drives.is_empty() {
         return;
@@ -87,6 +133,7 @@ pub fn apply(s: &mut State, serial: u32, msg: ScanMsg) -> bool {
     let Some(view) = s.drives.iter_mut().find(|d| d.drive.serial == serial) else {
         return false;
     };
+    let mut plan = false;
     match msg {
         ScanMsg::Progress(p) => view.progress = p,
         ScanMsg::Done(tree) => {
@@ -98,10 +145,74 @@ pub fn apply(s: &mut State, serial: u32, msg: ScanMsg) -> bool {
             };
             view.tree = Some(tree);
             view.status = ScanStatus::Done;
+            plan = true;
         }
         ScanMsg::Failed(e) => view.status = ScanStatus::Failed(e),
     }
+    if plan {
+        plan_previews(s, serial);
+    }
     true
+}
+
+/// Decide what to preview for a drive whose tree just arrived: six picks per project, queued
+/// first across the whole drive, then every remaining photo, newest project first.
+pub fn plan_previews(s: &mut State, serial: u32) {
+    let Some(view) = s.drives.iter().find(|d| d.drive.serial == serial) else {
+        return;
+    };
+    let Some(tree) = view.tree.as_ref() else {
+        return;
+    };
+    let root = tree.root.clone();
+    let mut pick_jobs = Vec::new();
+    let mut rest_jobs = Vec::new();
+    let mut picks_by_project = Vec::new();
+    let mut pending = Vec::new();
+
+    for bucket in &tree.buckets {
+        for project in &bucket.projects {
+            let picked = contact_sheet_picks(&project.files, &s.stars, PICKS);
+            let picked_paths: HashSet<PathBuf> =
+                picked.iter().map(|f| f.rel_path.clone()).collect();
+            for f in &picked {
+                pick_jobs.push(PreviewJob {
+                    serial,
+                    root: root.clone(),
+                    entry: (*f).clone(),
+                });
+                pending.push(f.rel_path.clone());
+            }
+            picks_by_project.push((
+                (serial, project.path.clone()),
+                picked
+                    .iter()
+                    .map(|f| f.rel_path.clone())
+                    .collect::<Vec<_>>(),
+            ));
+            for f in &project.files {
+                if matches!(f.kind, FileKind::Photo | FileKind::Raw)
+                    && !picked_paths.contains(&f.rel_path)
+                {
+                    rest_jobs.push(PreviewJob {
+                        serial,
+                        root: root.clone(),
+                        entry: f.clone(),
+                    });
+                }
+            }
+        }
+    }
+    for (key, picks) in picks_by_project {
+        s.picks.insert(key, picks);
+    }
+    for rel in pending {
+        s.thumbs.entry((serial, rel)).or_insert(ThumbState::Pending);
+    }
+    if let Some(p) = s.pipeline.as_ref() {
+        p.submit(Tier::Picks, pick_jobs);
+        p.submit(Tier::Rest, rest_jobs);
+    }
 }
 
 /// Before every frame. Drains every waiting message; true when any arrived.
@@ -110,15 +221,38 @@ pub fn poll(s: &mut State, _now: f64, _tx: &mut Tx) -> bool {
 }
 
 fn drain(s: &mut State) -> bool {
-    let Some(rx) = s.rx.as_ref() else {
-        return false;
-    };
-    let pending: Vec<(u32, ScanMsg)> = rx.try_iter().collect();
     let mut changed = false;
-    for (serial, msg) in pending {
-        changed |= apply(s, serial, msg);
+    if let Some(rx) = s.rx.as_ref() {
+        let pending: Vec<(u32, ScanMsg)> = rx.try_iter().collect();
+        for (serial, msg) in pending {
+            changed |= apply(s, serial, msg);
+        }
+    }
+    if let Some(prx) = s.prx.as_ref() {
+        let pending: Vec<PreviewMsg> = prx.try_iter().collect();
+        for m in pending {
+            changed |= apply_preview(s, m);
+        }
     }
     changed
+}
+
+fn apply_preview(s: &mut State, m: PreviewMsg) -> bool {
+    let key = (m.serial, m.rel_path);
+    if !s.thumbs.contains_key(&key) {
+        // Not planned (a Rest-tier file we do not show yet, or a stale drive). Remember
+        // nothing: Milestone 3 will index these for the Project screen.
+        return false;
+    }
+    let state = match m.result {
+        Ok(tile) => match s.images.as_ref() {
+            Some(images) => ThumbState::Ready(images.rgba(tile.width, tile.height, tile.rgba)),
+            None => ThumbState::Pending,
+        },
+        Err(_) => ThumbState::Failed,
+    };
+    s.thumbs.insert(key, state);
+    true
 }
 
 fn st(files: u64, bytes: u64, photos: u64, raws: u64, videos: u64) -> Stats {
@@ -142,7 +276,14 @@ fn proj(bucket: &str, name: &str, date: Option<(i32, u32, u32)>, stats: Stats) -
             day: d,
         }),
         stats,
-        files: Vec::new(),
+        files: (1..=6u64)
+            .map(|i| FileEntry {
+                rel_path: PathBuf::from(format!("{bucket}\\{name}\\{name}-{i}.jpg")),
+                size: 1,
+                modified: std::time::UNIX_EPOCH + std::time::Duration::from_secs(i),
+                kind: FileKind::Photo,
+            })
+            .collect(),
     }
 }
 
@@ -245,6 +386,7 @@ pub fn fixture(s: &mut State) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
 
     #[test]
     fn fixture_has_one_drive_with_two_buckets() {
@@ -364,5 +506,99 @@ mod tests {
         tx.send((7, ScanMsg::Progress(Progress::default())))
             .unwrap();
         assert!(!drain(&mut s));
+    }
+
+    #[test]
+    fn done_plans_picks_for_every_project_and_queues_them_first() {
+        let mut s = State::default();
+        let dir = tempfile::tempdir().unwrap();
+        let (ptx, prx) = mpsc::channel();
+        s.prx = Some(prx);
+        s.pipeline = Some(Pipeline::start(
+            dir.path().to_path_buf(),
+            1,
+            ptx,
+            Arc::new(|| {}),
+        ));
+        s.drives.push(DriveView {
+            drive: Drive {
+                letter: 'F',
+                label: "SSD".into(),
+                serial: 42,
+                filesystem: "exFAT".into(),
+                total_bytes: 10,
+                free_bytes: 5,
+                removable: false,
+            },
+            tree: None,
+            progress: Progress::default(),
+            status: ScanStatus::Scanning,
+        });
+        let files: Vec<FileEntry> = (0..20)
+            .map(|i| FileEntry {
+                rel_path: PathBuf::from(format!("Gym\\Meet\\f{i:02}.ARW")),
+                size: 1,
+                modified: std::time::UNIX_EPOCH + std::time::Duration::from_secs(i),
+                kind: dv_scan::FileKind::Raw,
+            })
+            .collect();
+        let project = Project {
+            name: "Meet".into(),
+            path: PathBuf::from("F:\\Gym\\Meet"),
+            date: None,
+            stats: Stats::default(),
+            files,
+        };
+        let tree = Tree {
+            root: PathBuf::from("F:\\"),
+            buckets: vec![Bucket {
+                name: "Gym".into(),
+                path: PathBuf::from("F:\\Gym"),
+                projects: vec![project],
+                loose: Stats::default(),
+            }],
+            loose: Stats::default(),
+        };
+        apply(&mut s, 42, ScanMsg::Done(tree));
+
+        let picks = s
+            .picks
+            .get(&(42, PathBuf::from("F:\\Gym\\Meet")))
+            .expect("picks recorded");
+        assert_eq!(picks.len(), 6);
+        assert_eq!(picks[0], PathBuf::from("Gym\\Meet\\f00.ARW"));
+        assert_eq!(picks[5], PathBuf::from("Gym\\Meet\\f19.ARW"));
+        for p in picks {
+            assert!(matches!(
+                s.thumbs.get(&(42, p.clone())),
+                Some(ThumbState::Pending)
+            ));
+        }
+        // 6 picks go first, 14 others follow; the test pipeline has no files to read, so it
+        // reports errors, which drain turns into Failed.
+        std::thread::sleep(std::time::Duration::from_millis(2000));
+        assert!(drain(&mut s));
+        assert!(matches!(
+            s.thumbs.get(&(42, PathBuf::from("Gym\\Meet\\f00.ARW"))),
+            Some(ThumbState::Failed)
+        ));
+    }
+
+    #[test]
+    fn preview_messages_for_unknown_files_are_ignored() {
+        let mut s = State::default();
+        let (ptx, prx) = mpsc::channel();
+        s.prx = Some(prx);
+        ptx.send(PreviewMsg {
+            serial: 1,
+            rel_path: PathBuf::from("x.jpg"),
+            result: Err("nope".into()),
+        })
+        .unwrap();
+        assert!(
+            !drain(&mut s),
+            "a message for a file we never planned changes nothing"
+        );
+        assert!(s.thumbs.is_empty());
     }
 }
