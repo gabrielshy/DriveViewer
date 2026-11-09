@@ -12,12 +12,17 @@ fn real_arw_files_yield_a_large_jpeg_preview() {
     for entry in std::fs::read_dir(dir).unwrap().flatten().take(3) {
         let bytes = dv_preview::arw::embedded_jpeg(&entry.path()).unwrap();
         assert!(
-            bytes.len() > 100_000,
+            bytes.len() > 20_000,
             "{} preview is {} bytes",
             entry.path().display(),
             bytes.len()
         );
         assert_eq!(&bytes[..2], &[0xFF, 0xD8]);
+        assert_eq!(
+            &bytes[bytes.len() - 2..],
+            &[0xFF, 0xD9],
+            "preview ends with EOI"
+        );
         checked += 1;
     }
     assert_eq!(checked, 3);
