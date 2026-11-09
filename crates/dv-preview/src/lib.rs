@@ -32,3 +32,26 @@ impl From<std::io::Error> for PreviewError {
         PreviewError::Io(e)
     }
 }
+
+pub mod thumb;
+
+pub use thumb::{THUMB_LONG_EDGE, THUMB_QUALITY, TILE_LONG_EDGE, Thumb};
+
+use std::path::Path;
+
+/// What kind of file `for_file` is looking at. Videos are not previewed in this milestone.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    Raw,
+    Photo,
+}
+
+/// A stored-size thumbnail for one file: ARW through its embedded preview, JPG by decoding
+/// the file. Reads the ARW's header and preview only; reads the whole JPG.
+pub fn for_file(path: &Path, kind: Kind) -> Result<Thumb, PreviewError> {
+    let bytes = match kind {
+        Kind::Raw => arw::embedded_jpeg(path)?,
+        Kind::Photo => std::fs::read(path)?,
+    };
+    thumb::make(&bytes, THUMB_LONG_EDGE)
+}
