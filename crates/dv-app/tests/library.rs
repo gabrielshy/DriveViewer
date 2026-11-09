@@ -42,10 +42,13 @@ fn the_rail_names_the_drive_and_its_capacity() {
 #[test]
 fn every_bucket_is_a_shelf_and_every_project_is_a_card() {
     let rt = runtime();
-    assert!(rt.find("shelf-Client Work").is_some());
-    assert!(rt.find("shelf-Gym").is_some());
-    assert!(rt.find("card-2026.10.24 Dance Night").is_some());
-    assert!(rt.find("card-Gym Edit Footage").is_some());
+    assert!(rt.find("shelf-F00DCAFE-Client Work").is_some());
+    assert!(rt.find("shelf-F00DCAFE-Gym").is_some());
+    assert!(
+        rt.find("card-F00DCAFE-Client Work-2026.10.24 Dance Night")
+            .is_some()
+    );
+    assert!(rt.find("card-F00DCAFE-Gym-Gym Edit Footage").is_some());
 }
 
 #[test]
@@ -76,4 +79,33 @@ fn an_empty_state_says_so_instead_of_drawing_nothing() {
     let mut rt = Runtime::new(State::default(), view, (1440.0, 900.0), Env::new(true, 1.0));
     rt.frame(0.0);
     assert!(text_present(&rt, "No drives to show"));
+}
+
+#[test]
+fn a_drive_with_no_project_folders_says_so() {
+    use dv_app::{DriveView, ScanStatus};
+    use dv_drives::Drive;
+    use dv_scan::{Progress, Stats, Tree};
+    let mut s = State::default();
+    s.drives.push(DriveView {
+        drive: Drive {
+            letter: 'E',
+            label: "Empty".into(),
+            serial: 1,
+            filesystem: "exFAT".into(),
+            total_bytes: 10,
+            free_bytes: 5,
+            removable: false,
+        },
+        tree: Some(Tree {
+            root: std::path::PathBuf::from("E:\\"),
+            buckets: vec![],
+            loose: Stats::default(),
+        }),
+        progress: Progress::default(),
+        status: ScanStatus::Done,
+    });
+    let mut rt = Runtime::new(s, view, (1440.0, 900.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    assert!(text_present(&rt, "No project folders on E:"));
 }

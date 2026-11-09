@@ -28,7 +28,7 @@ impl Drive {
     }
 }
 
-/// Every ready volume with a drive letter.
+/// Every ready fixed or removable volume with a drive letter.
 pub fn list() -> Vec<Drive> {
     #[cfg(windows)]
     {

@@ -26,8 +26,15 @@ pub fn library(s: &State) -> El {
     for d in &s.drives {
         match (&d.tree, &d.status) {
             (Some(tree), _) => {
+                if tree.buckets.is_empty() {
+                    page = page.child(
+                        text(format!("No project folders on {}:", d.drive.letter))
+                            .font(theme::UI)
+                            .color(p.text2),
+                    );
+                }
                 for b in &tree.buckets {
-                    page = page.child(shelf(b));
+                    page = page.child(shelf(d.drive.serial, b));
                 }
             }
             (None, ScanStatus::Failed(e)) => {
@@ -53,7 +60,7 @@ pub fn library(s: &State) -> El {
     page
 }
 
-fn shelf(b: &Bucket) -> El {
+fn shelf(serial: u32, b: &Bucket) -> El {
     let p = palette();
     let stats = b.stats();
     let meta = format!(
@@ -72,7 +79,7 @@ fn shelf(b: &Bucket) -> El {
     for chunk in b.projects.chunks(CARDS_PER_ROW) {
         let mut r = row().gap(GAP).w_full();
         for proj in chunk {
-            r = r.child(card(proj));
+            r = r.child(card(serial, &b.name, proj));
         }
         for _ in chunk.len()..CARDS_PER_ROW {
             r = r.child(el().grow(1.0).min_w(0.0));
@@ -81,7 +88,7 @@ fn shelf(b: &Bucket) -> El {
     }
 
     col()
-        .key(format!("shelf-{}", b.name))
+        .key(format!("shelf-{:08X}-{}", serial, b.name))
         .w_full()
         .child(header)
         .child(grid)

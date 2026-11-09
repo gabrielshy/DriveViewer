@@ -5,7 +5,7 @@ pub mod state;
 pub mod theme;
 pub mod view;
 
-pub use state::{State, fixture, poll, setup};
+pub use state::{DriveView, ScanStatus, State, fixture, poll, setup};
 pub use view::view;
 
 use rune::AppSpec;

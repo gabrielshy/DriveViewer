@@ -22,7 +22,7 @@ pub fn display_name(p: &Project) -> String {
     }
 }
 
-pub fn card(p: &Project) -> El {
+pub fn card(serial: u32, bucket_name: &str, p: &Project) -> El {
     let pal = palette();
     let s = &p.stats;
 
@@ -113,7 +113,7 @@ pub fn card(p: &Project) -> El {
         .child(stats);
 
     col()
-        .key(format!("card-{}", p.name))
+        .key(format!("card-{:08X}-{}-{}", serial, bucket_name, p.name))
         .role("button")
         .label(display_name(p))
         .grow(1.0)

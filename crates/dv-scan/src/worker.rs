@@ -17,7 +17,11 @@ pub type Wake = Arc<dyn Fn() + Send + Sync>;
 
 /// Scans `root` on a new thread. Every `Progress`, then one `Done` or `Failed`, goes to `tx`,
 /// and `wake` runs after each send. The thread name shows in profilers and panics.
-pub fn scan_in_background(root: PathBuf, tx: Sender<ScanMsg>, wake: Wake) -> JoinHandle<()> {
+pub fn scan_in_background(
+    root: PathBuf,
+    tx: Sender<ScanMsg>,
+    wake: Wake,
+) -> std::io::Result<JoinHandle<()>> {
     thread::Builder::new()
         .name(format!("dv-scan {}", root.display()))
         .spawn(move || {
@@ -27,13 +31,20 @@ pub fn scan_in_background(root: PathBuf, tx: Sender<ScanMsg>, wake: Wake) -> Joi
                     (*wake)();
                 }
             };
-            let result = scan(&root, &mut |p| send(ScanMsg::Progress(p)));
+            // A panic anywhere in the scan must still end in a terminal message, or the UI
+            // would show "scanning" forever.
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                scan(&root, &mut |p| send(ScanMsg::Progress(p)))
+            }));
             match result {
-                Ok(tree) => send(ScanMsg::Done(tree)),
-                Err(e) => send(ScanMsg::Failed(format!("{}: {e}", root.display()))),
+                Ok(Ok(tree)) => send(ScanMsg::Done(tree)),
+                Ok(Err(e)) => send(ScanMsg::Failed(format!("{}: {e}", root.display()))),
+                Err(_) => send(ScanMsg::Failed(format!(
+                    "{}: scan panicked",
+                    root.display()
+                ))),
             }
         })
-        .expect("spawn scan thread")
 }
 
 #[cfg(test)]
@@ -55,7 +66,7 @@ mod tests {
             w.fetch_add(1, Ordering::SeqCst);
         });
         let (tx, rx) = mpsc::channel();
-        let handle = scan_in_background(dir.path().to_path_buf(), tx, wake);
+        let handle = scan_in_background(dir.path().to_path_buf(), tx, wake).expect("spawn");
         handle.join().unwrap();
 
         let msgs: Vec<ScanMsg> = rx.try_iter().collect();
@@ -78,10 +89,36 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         let wake: Wake = Arc::new(|| {});
         scan_in_background(PathBuf::from("Z:/nope/nope"), tx, wake)
+            .expect("spawn")
             .join()
             .unwrap();
         let msgs: Vec<ScanMsg> = rx.try_iter().collect();
         assert_eq!(msgs.len(), 1);
         assert!(matches!(msgs[0], ScanMsg::Failed(_)));
+    }
+
+    #[test]
+    fn worker_reports_failed_when_scan_panics() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir_all(dir.path().join("Gym/2026.01.31 Meet")).unwrap();
+        fs::write(dir.path().join("Gym/2026.01.31 Meet/a.jpg"), b"x").unwrap();
+
+        // The waker panics once, inside the scan's progress callback.
+        let armed = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let wake: Wake = Arc::new(move || {
+            if armed.swap(false, Ordering::SeqCst) {
+                panic!("waker boom");
+            }
+        });
+        let (tx, rx) = mpsc::channel();
+        scan_in_background(dir.path().to_path_buf(), tx, wake)
+            .expect("spawn")
+            .join()
+            .expect("the thread must not die from a scan panic");
+        let msgs: Vec<ScanMsg> = rx.try_iter().collect();
+        let Some(ScanMsg::Failed(e)) = msgs.last() else {
+            panic!("last message is Failed, got {msgs:?}")
+        };
+        assert!(e.contains("panicked"), "{e}");
     }
 }

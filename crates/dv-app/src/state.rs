@@ -52,33 +52,40 @@ pub fn setup(s: &mut State, wake: Waker) {
     for drive in dv_drives::candidates() {
         let serial = drive.serial;
         let (dtx, drx) = mpsc::channel::<ScanMsg>();
-        // Tag each message with its serial on a tiny relay thread; the scanner stays generic.
-        // Wake again after forwarding: the scanner's own wake can fire before the relay has
-        // put the message on the shared channel, and a poll that finds it empty sleeps on.
-        let relay_tx = tx.clone();
-        let relay_wake = wake.clone();
-        std::thread::spawn(move || {
-            for msg in drx {
-                if relay_tx.send((serial, msg)).is_err() {
-                    break;
-                }
-                (*relay_wake)();
+        let status = match scan_in_background(drive.root(), dtx, wake.clone()) {
+            Ok(_) => {
+                // Tag each message with its serial on a tiny relay thread; the scanner stays
+                // generic. Wake again after forwarding: the scanner's own wake can fire before
+                // the relay has put the message on the shared channel, and a poll that finds
+                // it empty sleeps on.
+                let relay_tx = tx.clone();
+                let relay_wake = wake.clone();
+                std::thread::spawn(move || {
+                    for msg in drx {
+                        if relay_tx.send((serial, msg)).is_err() {
+                            break;
+                        }
+                        (*relay_wake)();
+                    }
+                });
+                ScanStatus::Scanning
             }
-        });
-        scan_in_background(drive.root(), dtx, wake.clone());
+            Err(e) => ScanStatus::Failed(format!("could not start scan: {e}")),
+        };
         s.drives.push(DriveView {
             drive,
             tree: None,
             progress: Progress::default(),
-            status: ScanStatus::Scanning,
+            status,
         });
     }
 }
 
-/// One message into state. Unknown serials (a drive removed meanwhile) are dropped.
-pub fn apply(s: &mut State, serial: u32, msg: ScanMsg) {
+/// One message into state. Unknown serials (a drive removed meanwhile) are dropped and
+/// return false; true means a drive matched and its state changed.
+pub fn apply(s: &mut State, serial: u32, msg: ScanMsg) -> bool {
     let Some(view) = s.drives.iter_mut().find(|d| d.drive.serial == serial) else {
-        return;
+        return false;
     };
     match msg {
         ScanMsg::Progress(p) => view.progress = p,
@@ -94,6 +101,7 @@ pub fn apply(s: &mut State, serial: u32, msg: ScanMsg) {
         }
         ScanMsg::Failed(e) => view.status = ScanStatus::Failed(e),
     }
+    true
 }
 
 /// Before every frame. Drains every waiting message; true when any arrived.
@@ -106,9 +114,9 @@ fn drain(s: &mut State) -> bool {
         return false;
     };
     let pending: Vec<(u32, ScanMsg)> = rx.try_iter().collect();
-    let changed = !pending.is_empty();
+    let mut changed = false;
     for (serial, msg) in pending {
-        apply(s, serial, msg);
+        changed |= apply(s, serial, msg);
     }
     changed
 }
@@ -343,7 +351,17 @@ mod tests {
     #[test]
     fn messages_for_unknown_serials_are_ignored() {
         let mut s = State::default();
-        apply(&mut s, 7, ScanMsg::Progress(Progress::default()));
+        assert!(!apply(&mut s, 7, ScanMsg::Progress(Progress::default())));
         assert!(s.drives.is_empty());
+    }
+
+    #[test]
+    fn drain_is_false_when_the_only_message_is_for_an_unknown_serial() {
+        let mut s = State::default();
+        let (tx, rx) = mpsc::channel();
+        s.rx = Some(rx);
+        tx.send((7, ScanMsg::Progress(Progress::default())))
+            .unwrap();
+        assert!(!drain(&mut s));
     }
 }
