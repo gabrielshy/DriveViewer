@@ -1,6 +1,6 @@
 //! From JPEG bytes to a small, upright thumbnail.
 
-use std::io::Cursor;
+use std::io::{BufRead, Cursor, Read, Seek, SeekFrom};
 
 use image::codecs::jpeg::JpegEncoder;
 use image::metadata::Orientation;
@@ -40,9 +40,9 @@ fn decode_upright(bytes: &[u8]) -> Result<DynamicImage, PreviewError> {
 
 /// Decode at the smallest DCT scale (1, 1/2, 1/4, 1/8) that keeps the longer side at or above
 /// `long_edge`, then turn upright. Far less work and memory than a full-size decode.
-pub(crate) fn decode_scaled(bytes: &[u8], long_edge: u32) -> Result<DynamicImage, PreviewError> {
+pub(crate) fn decode_scaled(r: impl Read, long_edge: u32) -> Result<DynamicImage, PreviewError> {
     let bad = |e: jpeg_decoder::Error| PreviewError::BadJpeg(e.to_string());
-    let mut decoder = jpeg_decoder::Decoder::new(Cursor::new(bytes));
+    let mut decoder = jpeg_decoder::Decoder::new(r);
     decoder.read_info().map_err(bad)?;
     let info = decoder
         .info()
@@ -72,6 +72,8 @@ pub(crate) fn decode_scaled(bytes: &[u8], long_edge: u32) -> Result<DynamicImage
             DynamicImage::ImageLuma8(ImageBuffer::from_raw(ow, oh, pixels).ok_or_else(mismatch)?)
         }
         jpeg_decoder::PixelFormat::CMYK32 => {
+            // jpeg-decoder returns Adobe-style inverted CMYK (255 = no ink), so the RGB value is
+            // simply c * k / 255. The textbook 255 - c * k / 255 is wrong for this decoder.
             let rgb: Vec<u8> = pixels
                 .as_chunks::<4>()
                 .0
@@ -99,7 +101,21 @@ pub(crate) fn decode_scaled(bytes: &[u8], long_edge: u32) -> Result<DynamicImage
 
 /// Fast path first; anything `jpeg-decoder` rejects goes through the general decoder.
 fn decode_for_thumb(bytes: &[u8], long_edge: u32) -> Result<DynamicImage, PreviewError> {
-    decode_scaled(bytes, long_edge).or_else(|_| decode_upright(bytes))
+    decode_scaled(Cursor::new(bytes), long_edge).or_else(|e| {
+        log_fallback(&e);
+        decode_upright(bytes)
+    })
+}
+
+thread_local! {
+    static FALLBACK_LOGGED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Under `DV_TIMING`, say once per thread why the scaled decoder was skipped.
+fn log_fallback(e: &PreviewError) {
+    if std::env::var_os("DV_TIMING").is_some() && !FALLBACK_LOGGED.replace(true) {
+        eprintln!("dv: scaled JPEG decode fell back to full decoder: {e}");
+    }
 }
 
 fn shrink(img: &DynamicImage, long_edge: u32) -> DynamicImage {
@@ -112,7 +128,29 @@ fn shrink(img: &DynamicImage, long_edge: u32) -> DynamicImage {
 
 /// Decode, turn upright, shrink to `long_edge` on the longer side, re-encode as JPEG.
 pub fn make(bytes: &[u8], long_edge: u32) -> Result<Thumb, PreviewError> {
-    let img = decode_for_thumb(bytes, long_edge)?;
+    finish(decode_for_thumb(bytes, long_edge)?, long_edge)
+}
+
+/// Like `make`, but streams from a reader so a large file is never held whole in memory.
+/// If the scaled decoder rejects the stream, rewinds and uses the full decoder on the rest.
+pub fn make_from_reader<R: BufRead + Seek>(
+    mut r: R,
+    long_edge: u32,
+) -> Result<Thumb, PreviewError> {
+    let img = match decode_scaled(&mut r, long_edge) {
+        Ok(img) => img,
+        Err(e) => {
+            log_fallback(&e);
+            r.seek(SeekFrom::Start(0))?;
+            let mut bytes = Vec::new();
+            r.read_to_end(&mut bytes)?;
+            decode_upright(&bytes)?
+        }
+    };
+    finish(img, long_edge)
+}
+
+fn finish(img: DynamicImage, long_edge: u32) -> Result<Thumb, PreviewError> {
     let small = shrink(&img, long_edge);
     let mut out = Cursor::new(Vec::with_capacity(64 * 1024));
     small
@@ -201,7 +239,7 @@ mod tests {
 
     #[test]
     fn decode_scaled_picks_a_reduced_scale_above_the_long_edge() {
-        let img = decode_scaled(&photo(4000, 3000), 512).unwrap();
+        let img = decode_scaled(Cursor::new(photo(4000, 3000)), 512).unwrap();
         let long = img.width().max(img.height());
         assert!((512..=1000).contains(&long), "long side {long}");
         let rgb = img.to_rgb8();
@@ -221,6 +259,61 @@ mod tests {
 
     #[test]
     fn decode_scaled_rejects_garbage() {
-        assert!(decode_scaled(b"nope", 512).is_err());
+        assert!(decode_scaled(Cursor::new(b"nope"), 512).is_err());
+    }
+
+    #[test]
+    fn reader_matches_make_on_a_large_jpeg() {
+        let bytes = photo(4000, 3000);
+        let t = make_from_reader(Cursor::new(bytes), 512).unwrap();
+        assert_eq!((t.width, t.height), (512, 384));
+    }
+
+    #[test]
+    fn reader_falls_back_to_the_full_decoder_after_seeking_back() {
+        let img = ImageBuffer::from_fn(64, 32, |_, _| Rgb([10u8, 200, 10]));
+        let mut png = Cursor::new(Vec::new());
+        DynamicImage::ImageRgb8(img)
+            .write_to(&mut png, image::ImageFormat::Png)
+            .unwrap();
+        let t = make_from_reader(Cursor::new(png.into_inner()), 512).unwrap();
+        assert_eq!((t.width, t.height), (64, 32));
+    }
+
+    #[test]
+    fn reader_rejects_garbage() {
+        let err = make_from_reader(Cursor::new(b"not a jpeg at all".to_vec()), 512).unwrap_err();
+        assert!(matches!(err, PreviewError::BadJpeg(_)));
+    }
+
+    #[test]
+    fn exif_orientation_6_rotates_end_to_end() {
+        let jpeg = photo(400, 200);
+        let mut tiff = Vec::new();
+        tiff.extend_from_slice(b"II");
+        tiff.extend_from_slice(&42u16.to_le_bytes());
+        tiff.extend_from_slice(&8u32.to_le_bytes());
+        tiff.extend_from_slice(&1u16.to_le_bytes());
+        tiff.extend_from_slice(&0x0112u16.to_le_bytes());
+        tiff.extend_from_slice(&3u16.to_le_bytes());
+        tiff.extend_from_slice(&1u32.to_le_bytes());
+        tiff.extend_from_slice(&6u16.to_le_bytes());
+        tiff.extend_from_slice(&[0, 0]);
+        tiff.extend_from_slice(&0u32.to_le_bytes());
+        let mut seg = b"Exif  ".to_vec();
+        seg.extend_from_slice(&tiff);
+        let len = (seg.len() + 2) as u16;
+        let mut bytes = vec![0xFF, 0xD8, 0xFF, 0xE1];
+        bytes.extend_from_slice(&len.to_be_bytes());
+        bytes.extend_from_slice(&seg);
+        bytes.extend_from_slice(&jpeg[2..]);
+        let t = make(&bytes, 512).unwrap();
+        assert_eq!((t.width, t.height), (200, 400));
+    }
+
+    #[test]
+    fn decode_scaled_leaves_a_small_image_alone() {
+        let img = decode_scaled(Cursor::new(photo(300, 200)), 512).unwrap();
+        assert_eq!((img.width(), img.height()), (300, 200));
     }
 }

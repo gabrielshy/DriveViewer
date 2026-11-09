@@ -12,9 +12,15 @@ use rune::{Image, ImageCache, Tx, Waker};
 
 use crate::previews::{Pipeline, PreviewJob, PreviewMsg, Tier};
 
-/// Preview worker threads. Measured on the real drive: 8 readers reach about 750 ARW
-/// previews a second; decode is the limit after that.
-pub const PREVIEW_WORKERS: usize = 8;
+/// Preview worker threads: one per logical core, clamped to 4..=16. JPGs stream through a
+/// 256 KiB buffer and a ~1.5 MB scaled output, so 16 workers cost about 2 MB each, far under
+/// the memory target; decode throughput flattens beyond the physical cores.
+pub fn preview_workers() -> usize {
+    std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(8)
+        .clamp(4, 16)
+}
 
 pub enum ThumbState {
     Pending,
@@ -88,7 +94,7 @@ pub fn setup(s: &mut State, wake: Waker) {
     });
     s.pipeline = Some(Pipeline::start(
         cache_dir,
-        PREVIEW_WORKERS,
+        preview_workers(),
         ptx,
         wake.clone(),
     ));
@@ -218,10 +224,11 @@ pub fn plan_previews(s: &mut State, serial: u32) {
             .filter(|j| j.entry.kind == FileKind::Raw)
             .count();
         eprintln!(
-            "dv: picks planned: {} files ({} raw, {} photo)",
+            "dv: picks planned: {} files ({} raw, {} photo), {} workers",
             pick_jobs.len(),
             raw,
-            pick_jobs.len() - raw
+            pick_jobs.len() - raw,
+            preview_workers()
         );
     }
     if let Some(p) = s.pipeline.as_ref() {
@@ -404,6 +411,11 @@ pub fn fixture(s: &mut State) {
 mod tests {
     use super::*;
     use std::sync::Arc;
+
+    #[test]
+    fn preview_workers_is_clamped() {
+        assert!((4..=16).contains(&preview_workers()));
+    }
 
     #[test]
     fn fixture_has_one_drive_with_two_buckets() {

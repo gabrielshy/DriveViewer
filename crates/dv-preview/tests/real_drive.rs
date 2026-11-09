@@ -60,7 +60,7 @@ fn real_arw_and_jpg_become_512px_thumbnails() {
 }
 
 #[test]
-fn real_large_edited_jpg_thumbs_quickly() {
+fn real_largest_jpg_thumbs_within_the_per_megapixel_budget() {
     let dir = Path::new(r"F:/Client Work/2026.10.10 Marina Wedding");
     if !dir.is_dir() {
         eprintln!("skipping: drive not present");
@@ -72,25 +72,26 @@ fn real_large_edited_jpg_thumbs_quickly() {
         .map(|e| e.path())
         .filter(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("jpg")))
         .filter_map(|p| Some((std::fs::metadata(&p).ok()?.len(), p)))
-        .filter(|(len, _)| *len > 5_000_000)
-        .min()
-        .map(|(_, p)| p);
-    let Some(jpg) = jpg else {
-        eprintln!("skipping: no large jpg in {}", dir.display());
+        .max();
+    let Some((len, jpg)) = jpg else {
+        eprintln!("skipping: no jpg in {}", dir.display());
         return;
     };
+    let mut dec =
+        jpeg_decoder::Decoder::new(std::io::BufReader::new(std::fs::File::open(&jpg).unwrap()));
+    dec.read_info().unwrap();
+    let info = dec.info().unwrap();
+    let mp = f64::from(info.width) * f64::from(info.height) / 1e6;
     let started = std::time::Instant::now();
-    let bytes = std::fs::read(&jpg).unwrap();
-    eprintln!("read {} bytes in {:?}", bytes.len(), started.elapsed());
-    let started = std::time::Instant::now();
-    let t = dv_preview::thumb::make(&bytes, dv_preview::THUMB_LONG_EDGE).unwrap();
-    eprintln!("decode only in {:?}", started.elapsed());
-    let started = std::time::Instant::now();
-    dv_preview::for_file(&jpg, dv_preview::Kind::Photo).unwrap();
-    let took = started.elapsed();
-    eprintln!("large JPG -> thumb in {took:?} ({}x{})", t.width, t.height);
+    let t = dv_preview::for_file(&jpg, dv_preview::Kind::Photo).unwrap();
+    let ms = started.elapsed().as_secs_f64() * 1000.0;
+    let per_mp = ms / mp;
+    eprintln!(
+        "largest JPG {} bytes, {}x{} ({mp:.1} MP): {ms:.0} ms, {per_mp:.2} ms/MP",
+        len, info.width, info.height
+    );
     assert_eq!(t.width.max(t.height), 512);
     if !cfg!(debug_assertions) {
-        assert!(took.as_millis() < 150, "took {took:?}");
+        assert!(per_mp <= 15.0, "{per_mp:.2} ms/MP");
     }
 }

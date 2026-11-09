@@ -48,11 +48,14 @@ pub enum Kind {
 }
 
 /// A stored-size thumbnail for one file: ARW through its embedded preview, JPG by decoding
-/// the file. Reads the ARW's header and preview only; reads the whole JPG.
+/// the file. Reads the ARW's header and preview only; streams the JPG through a buffered reader.
 pub fn for_file(path: &Path, kind: Kind) -> Result<Thumb, PreviewError> {
-    let bytes = match kind {
-        Kind::Raw => arw::embedded_jpeg(path)?,
-        Kind::Photo => std::fs::read(path)?,
-    };
-    thumb::make(&bytes, THUMB_LONG_EDGE)
+    match kind {
+        Kind::Raw => thumb::make(&arw::embedded_jpeg(path)?, THUMB_LONG_EDGE),
+        Kind::Photo => {
+            let file = std::fs::File::open(path)?;
+            let reader = std::io::BufReader::with_capacity(256 * 1024, file);
+            thumb::make_from_reader(reader, THUMB_LONG_EDGE)
+        }
+    }
 }
