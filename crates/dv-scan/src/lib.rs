@@ -7,3 +7,5 @@ pub mod tree;
 pub use date::{Date, date_in_name};
 pub use kind::{FileKind, kind_of};
 pub use tree::{Bucket, Progress, Project, SKIP_DIRS, Stats, Tree, scan};
+pub mod worker;
+pub use worker::{ScanMsg, Wake, scan_in_background};
