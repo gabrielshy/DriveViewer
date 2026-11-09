@@ -189,6 +189,11 @@ fn finish_pick(shared: &Shared) {
             t0.elapsed().as_millis()
         );
     }
+    if q.picks_done == q.picks_submitted {
+        q.picks_done = 0;
+        q.picks_submitted = 0;
+        q.picks_started = None;
+    }
 }
 
 fn worker(shared: Arc<Shared>, cache_dir: PathBuf, tx: Sender<PreviewMsg>, wake: Wake) {
@@ -200,10 +205,18 @@ fn worker(shared: Arc<Shared>, cache_dir: PathBuf, tx: Sender<PreviewMsg>, wake:
         }
     };
     while let Some((tier, job)) = next_job(&shared) {
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        // AssertUnwindSafe is acceptable: the only panic sources are the file read and the
+        // image decoder, which run outside any SQLite transaction, and rusqlite rolls back an
+        // open transaction on drop. Even so, the connection is reopened after a panic below.
+        let result = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             make_tile(cache.as_mut(), &job)
-        }))
-        .unwrap_or_else(|_| Err("preview worker panicked".to_string()));
+        })) {
+            Ok(r) => r,
+            Err(_) => {
+                cache = Cache::open(&cache_dir).ok();
+                Err("preview worker panicked".to_string())
+            }
+        };
         if tier == Tier::Picks {
             finish_pick(&shared);
         }
@@ -354,17 +367,18 @@ mod tests {
         let cache = Cache::open(cache_dir.path()).unwrap();
         assert_eq!(cache.count(0xF00D_CAFE).unwrap(), (2, 0));
 
-        // Second run: delete the source files; the cache alone must serve the tiles.
+        // Second run: capture b's job, delete every source file, and resubmit it unchanged.
+        // The tile can only come from the cache.
+        let b_job = job(drive.path(), "Trip\\b.jpg", FileKind::Photo);
         std::fs::remove_file(drive.path().join("Trip/a.jpg")).unwrap();
+        std::fs::remove_file(drive.path().join("Trip/b.jpg")).unwrap();
         let (tx, rx) = mpsc::channel();
         let pipe = Pipeline::start(cache_dir.path().to_path_buf(), 1, tx, wake);
-        let mut j = job(drive.path(), "Trip\\b.jpg", FileKind::Photo);
-        // Reuse a.jpg's recorded size and mtime by building its job from b's metadata is not
-        // valid, so submit b only and assert it was not re-read: the drive file stays untouched.
-        j.entry.rel_path = PathBuf::from("Trip\\b.jpg");
-        pipe.submit(Tier::Picks, vec![j]);
+        pipe.submit(Tier::Picks, vec![b_job]);
         let msgs = collect(&rx, 1);
-        assert!(msgs[0].result.is_ok());
+        assert_eq!(msgs.len(), 1);
+        let tile = msgs[0].result.as_ref().unwrap();
+        assert_eq!(tile.width.max(tile.height), TILE_LONG_EDGE);
         pipe.shutdown();
     }
 

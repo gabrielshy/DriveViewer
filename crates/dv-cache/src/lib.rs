@@ -90,6 +90,7 @@ impl Cache {
     pub fn open(dir: &Path) -> Result<Cache, CacheError> {
         fs::create_dir_all(dir.join("thumbs"))?;
         let db = Connection::open(dir.join("index.sqlite"))?;
+        db.busy_timeout(std::time::Duration::from_secs(5))?;
         db.pragma_update(None, "journal_mode", "WAL")?;
         db.pragma_update(None, "synchronous", "NORMAL")?;
         db.execute_batch(SCHEMA)?;
@@ -305,5 +306,25 @@ mod tests {
             cache.lookup(&key(rel, 10, 100)).unwrap(),
             Lookup::Hit(_)
         ));
+    }
+
+    #[test]
+    fn two_connections_can_write_concurrently() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut handles = Vec::new();
+        for t in 0..2 {
+            let mut cache = Cache::open(dir.path()).unwrap();
+            handles.push(std::thread::spawn(move || {
+                for i in 0..50 {
+                    let rel = PathBuf::from(format!("t{t}/f{i}.jpg"));
+                    cache.store(&key(&rel, 10, 100), &thumb()).unwrap();
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        let cache = Cache::open(dir.path()).unwrap();
+        assert_eq!(cache.count(0xF00D_CAFE).unwrap(), (100, 0));
     }
 }
