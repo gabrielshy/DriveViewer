@@ -49,13 +49,40 @@ pub enum Kind {
 
 /// A stored-size thumbnail for one file: ARW through its embedded preview, JPG by decoding
 /// the file. Reads the ARW's header and preview only; streams the JPG through a buffered reader.
+/// An ARW's preview JPEG has no EXIF, so the ARW's own IFD0 orientation turns it upright.
 pub fn for_file(path: &Path, kind: Kind) -> Result<Thumb, PreviewError> {
     match kind {
-        Kind::Raw => thumb::make(&arw::embedded_jpeg(path)?, THUMB_LONG_EDGE),
+        Kind::Raw => {
+            let preview = arw::embedded_preview(path)?;
+            thumb::make_with_orientation(&preview.jpeg, THUMB_LONG_EDGE, preview.orientation)
+        }
         Kind::Photo => {
             let file = std::fs::File::open(path)?;
             let reader = std::io::BufReader::with_capacity(256 * 1024, file);
             thumb::make_from_reader(reader, THUMB_LONG_EDGE)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use image::codecs::jpeg::JpegEncoder;
+    use image::{DynamicImage, ImageBuffer, Rgb};
+
+    #[test]
+    fn a_portrait_arw_becomes_an_upright_thumb_via_the_ifd0_orientation() {
+        // A 400x200 JPEG without EXIF, inside a TIFF whose IFD0 says orientation 6.
+        let img = ImageBuffer::from_fn(400, 200, |_, _| Rgb([120u8, 60, 30]));
+        let mut jpeg = std::io::Cursor::new(Vec::new());
+        DynamicImage::ImageRgb8(img)
+            .write_with_encoder(JpegEncoder::new_with_quality(&mut jpeg, 90))
+            .unwrap();
+        let data = arw::tests::tiff_with_orientation(false, &jpeg.into_inner(), Some(6));
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("portrait.ARW");
+        std::fs::write(&p, data).unwrap();
+        let t = for_file(&p, Kind::Raw).unwrap();
+        assert_eq!((t.width, t.height), (200, 400));
     }
 }

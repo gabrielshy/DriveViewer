@@ -70,6 +70,51 @@ CREATE TABLE IF NOT EXISTS files (
 );
 ";
 
+/// Bumped whenever cached thumbnails made by older code are wrong in a way size and mtime
+/// cannot detect. 2: ARW previews now honour the ARW's IFD0 orientation (portraits were
+/// stored sideways).
+const SCHEMA_VERSION: i64 = 2;
+
+/// An index from an older `SCHEMA_VERSION` is emptied, thumbnails and all; a fresh database
+/// only records the version. Runs under a write lock so workers opening the cache at the same
+/// time migrate it once: the others wait on the busy timeout, then see the new version.
+fn migrate(dir: &Path, db: &Connection) -> Result<(), CacheError> {
+    let version: i64 = db.pragma_query_value(None, "user_version", |r| r.get(0))?;
+    if version >= SCHEMA_VERSION {
+        return Ok(());
+    }
+    db.execute_batch("BEGIN IMMEDIATE")?;
+    let result = (|| -> Result<(), CacheError> {
+        let version: i64 = db.pragma_query_value(None, "user_version", |r| r.get(0))?;
+        if version >= SCHEMA_VERSION {
+            return Ok(());
+        }
+        let has_files: bool = db.query_row(
+            "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'files')",
+            [],
+            |r| r.get(0),
+        )?;
+        if has_files {
+            db.execute("DELETE FROM files", [])?;
+            let thumbs = dir.join("thumbs");
+            match fs::remove_dir_all(&thumbs) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+                _ => {}
+            }
+            fs::create_dir_all(&thumbs)?;
+        }
+        db.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+        Ok(())
+    })();
+    match result {
+        Ok(()) => db.execute_batch("COMMIT")?,
+        Err(_) => {
+            let _ = db.execute_batch("ROLLBACK");
+        }
+    }
+    result
+}
+
 fn ns(t: SystemTime) -> i64 {
     t.duration_since(UNIX_EPOCH)
         .map(|d| d.as_nanos() as i64)
@@ -93,6 +138,7 @@ impl Cache {
         db.busy_timeout(std::time::Duration::from_secs(5))?;
         db.pragma_update(None, "journal_mode", "WAL")?;
         db.pragma_update(None, "synchronous", "NORMAL")?;
+        migrate(dir, &db)?;
         db.execute_batch(SCHEMA)?;
         Ok(Cache {
             dir: dir.to_path_buf(),
@@ -306,6 +352,44 @@ mod tests {
             cache.lookup(&key(rel, 10, 100)).unwrap(),
             Lookup::Hit(_)
         ));
+    }
+
+    #[test]
+    fn an_older_schema_version_empties_the_index_and_the_thumbs() {
+        let dir = tempfile::tempdir().unwrap();
+        let rel = Path::new("RAW\\portrait.arw");
+        let thumb_path = {
+            let mut cache = Cache::open(dir.path()).unwrap();
+            cache.store(&key(rel, 10, 100), &thumb()).unwrap()
+        };
+        assert!(thumb_path.is_file());
+        {
+            let raw = Connection::open(dir.path().join("index.sqlite")).unwrap();
+            raw.pragma_update(None, "user_version", 1).unwrap();
+        }
+        let cache = Cache::open(dir.path()).unwrap();
+        assert_eq!(cache.count(0xF00D_CAFE).unwrap(), (0, 0));
+        assert!(!thumb_path.exists(), "stale thumb removed");
+        assert!(dir.path().join("thumbs").is_dir());
+        assert_eq!(cache.lookup(&key(rel, 10, 100)).unwrap(), Lookup::Miss);
+        let version: i64 = cache
+            .db
+            .pragma_query_value(None, "user_version", |r| r.get(0))
+            .unwrap();
+        assert_eq!(version, SCHEMA_VERSION);
+    }
+
+    #[test]
+    fn reopening_at_the_current_version_keeps_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let rel = Path::new("a.jpg");
+        let thumb_path = {
+            let mut cache = Cache::open(dir.path()).unwrap();
+            cache.store(&key(rel, 10, 100), &thumb()).unwrap()
+        };
+        let cache = Cache::open(dir.path()).unwrap();
+        assert_eq!(cache.count(0xF00D_CAFE).unwrap(), (1, 0));
+        assert!(thumb_path.is_file());
     }
 
     #[test]

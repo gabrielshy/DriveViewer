@@ -5,13 +5,13 @@ use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, Once};
 use std::thread::JoinHandle;
 use std::time::Instant;
 
 use dv_cache::{Cache, FileKey, Lookup};
 use dv_preview::thumb::tile_rgba;
-use dv_preview::{Kind, TILE_LONG_EDGE, for_file};
+use dv_preview::{Kind, PreviewError, TILE_LONG_EDGE, for_file};
 use dv_scan::{FileEntry, FileKind, Wake};
 
 #[derive(Clone, Debug)]
@@ -38,7 +38,10 @@ pub struct Tile {
 pub struct PreviewMsg {
     pub serial: u32,
     pub rel_path: PathBuf,
-    pub result: Result<Tile, String>,
+    pub tier: Tier,
+    /// `Ok(Some(tile))` for picks; `Ok(None)` for a Rest-tier file that is now cached (the UI
+    /// does not show those yet, so no tile is decoded); `Err` when no preview could be made.
+    pub result: Result<Option<Tile>, String>,
 }
 
 struct Queues {
@@ -58,12 +61,15 @@ struct Shared {
 
 pub struct Pipeline {
     shared: Arc<Shared>,
-    workers: Vec<JoinHandle<()>>,
+    /// The starter thread; it returns the worker handles once it has spawned them.
+    starter: Option<JoinHandle<Vec<JoinHandle<()>>>>,
     stopped: Arc<AtomicBool>,
 }
 
 impl Pipeline {
-    /// Starts `workers` threads, each with its own cache connection to `cache_dir`.
+    /// Starts `workers` threads, each with its own cache connection to `cache_dir`. Returns at
+    /// once: a starter thread opens the cache, then spawns the workers, so the UI thread never
+    /// touches the filesystem here. Jobs submitted meanwhile wait in the queue.
     pub fn start(
         cache_dir: PathBuf,
         workers: usize,
@@ -82,25 +88,32 @@ impl Pipeline {
             }),
             ready: Condvar::new(),
         });
-        // Create the schema and switch the database to WAL once, before the workers race to do
-        // it on their own connections (switching journal mode can fail with "database is locked").
-        drop(Cache::open(&cache_dir));
         let stopped = Arc::new(AtomicBool::new(false));
-        let handles = (0..workers.max(1))
-            .map(|i| {
-                let shared = shared.clone();
-                let tx = tx.clone();
-                let wake = wake.clone();
-                let cache_dir = cache_dir.clone();
-                std::thread::Builder::new()
-                    .name(format!("dv-preview-{i}"))
-                    .spawn(move || worker(shared, cache_dir, tx, wake))
-                    .expect("spawn preview worker")
+        let starter_shared = shared.clone();
+        let starter = std::thread::Builder::new()
+            .name("dv-preview-start".into())
+            .spawn(move || {
+                // Create the schema, switch to WAL and migrate once, before the workers race to
+                // do it on their own connections: a concurrent first open can fail with
+                // "database is locked" even with the busy timeout.
+                drop(Cache::open(&cache_dir));
+                (0..workers.max(1))
+                    .map(|i| {
+                        let shared = starter_shared.clone();
+                        let tx = tx.clone();
+                        let wake = wake.clone();
+                        let cache_dir = cache_dir.clone();
+                        std::thread::Builder::new()
+                            .name(format!("dv-preview-{i}"))
+                            .spawn(move || worker(shared, cache_dir, tx, wake))
+                            .expect("spawn preview worker")
+                    })
+                    .collect()
             })
-            .collect();
+            .expect("spawn preview starter");
         Pipeline {
             shared,
-            workers: handles,
+            starter: Some(starter),
             stopped,
         }
     }
@@ -132,7 +145,12 @@ impl Pipeline {
         self.shared.queues.lock().unwrap().stop = true;
         self.shared.ready.notify_all();
         self.stopped.store(true, Ordering::SeqCst);
-        for h in self.workers.drain(..) {
+        let workers = self
+            .starter
+            .take()
+            .and_then(|s| s.join().ok())
+            .unwrap_or_default();
+        for h in workers {
             let _ = h.join();
         }
     }
@@ -196,11 +214,17 @@ fn finish_pick(shared: &Shared) {
     }
 }
 
+static CACHE_UNAVAILABLE_LOGGED: Once = Once::new();
+
 fn worker(shared: Arc<Shared>, cache_dir: PathBuf, tx: Sender<PreviewMsg>, wake: Wake) {
     let mut cache = match Cache::open(&cache_dir) {
         Ok(c) => Some(c),
         Err(e) => {
-            eprintln!("dv: preview cache unavailable ({e}); previews will be made but not cached");
+            CACHE_UNAVAILABLE_LOGGED.call_once(|| {
+                eprintln!(
+                    "dv: preview cache unavailable ({e}); previews will be made but not cached"
+                );
+            });
             None
         }
     };
@@ -209,7 +233,7 @@ fn worker(shared: Arc<Shared>, cache_dir: PathBuf, tx: Sender<PreviewMsg>, wake:
         // image decoder, which run outside any SQLite transaction, and rusqlite rolls back an
         // open transaction on drop. Even so, the connection is reopened after a panic below.
         let result = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            make_tile(cache.as_mut(), &job)
+            make_tile(cache.as_mut(), &job, tier)
         })) {
             Ok(r) => r,
             Err(_) => {
@@ -224,6 +248,7 @@ fn worker(shared: Arc<Shared>, cache_dir: PathBuf, tx: Sender<PreviewMsg>, wake:
             .send(PreviewMsg {
                 serial: job.serial,
                 rel_path: job.entry.rel_path.clone(),
+                tier,
                 result,
             })
             .is_err()
@@ -234,7 +259,14 @@ fn worker(shared: Arc<Shared>, cache_dir: PathBuf, tx: Sender<PreviewMsg>, wake:
     }
 }
 
-fn make_tile(cache: Option<&mut Cache>, job: &PreviewJob) -> Result<Tile, String> {
+/// Picks get a tile; Rest-tier files are only cached (`Ok(None)`). Only errors that say
+/// something about the file itself are remembered as failed: an IO error (a yanked drive, a
+/// file that vanished) is reported but not recorded, so the next run tries again.
+fn make_tile(
+    cache: Option<&mut Cache>,
+    job: &PreviewJob,
+    tier: Tier,
+) -> Result<Option<Tile>, String> {
     let kind = match job.entry.kind {
         FileKind::Raw => Kind::Raw,
         FileKind::Photo => Kind::Photo,
@@ -247,12 +279,21 @@ fn make_tile(cache: Option<&mut Cache>, job: &PreviewJob) -> Result<Tile, String
         size: job.entry.size,
         modified: job.entry.modified,
     };
+    let want_tile = tier == Tier::Picks;
 
     if let Some(c) = cache.as_deref() {
-        match c.lookup(&key).map_err(|e| e.to_string())? {
+        let found = c.lookup(&key).unwrap_or_else(|e| {
+            eprintln!(
+                "dv: cache lookup failed for {}: {e}; making the preview again",
+                job.entry.rel_path.display()
+            );
+            Lookup::Miss
+        });
+        match found {
+            Lookup::Hit(_) if !want_tile => return Ok(None),
             Lookup::Hit(path) => {
                 let jpeg = std::fs::read(&path).map_err(|e| e.to_string())?;
-                return tile_from_jpeg(&jpeg);
+                return tile_from_jpeg(&jpeg).map(Some);
             }
             Lookup::Failed => return Err("previously failed".into()),
             Lookup::Miss => {}
@@ -267,11 +308,22 @@ fn make_tile(cache: Option<&mut Cache>, job: &PreviewJob) -> Result<Tile, String
             {
                 eprintln!("dv: could not cache {}: {e}", job.entry.rel_path.display());
             }
-            tile_from_jpeg(&thumb.jpeg)
+            if want_tile {
+                tile_from_jpeg(&thumb.jpeg).map(Some)
+            } else {
+                Ok(None)
+            }
         }
         Err(e) => {
             let msg = e.to_string();
-            if let Some(c) = cache {
+            let about_the_file = matches!(
+                e,
+                PreviewError::NotTiff
+                    | PreviewError::NoEmbeddedJpeg
+                    | PreviewError::BadJpeg(_)
+                    | PreviewError::Unsupported(_)
+            );
+            if about_the_file && let Some(c) = cache {
                 let _ = c.record_failed(&key, &msg);
             }
             Err(msg)
@@ -293,7 +345,7 @@ mod tests {
     use super::*;
     use std::sync::atomic::AtomicUsize;
     use std::sync::mpsc;
-    use std::time::{Duration, SystemTime};
+    use std::time::Duration;
 
     fn jpg_bytes(w: u32, h: u32) -> Vec<u8> {
         use image::codecs::jpeg::JpegEncoder;
@@ -357,12 +409,19 @@ mod tests {
         let msgs = collect(&rx, 2);
         assert_eq!(msgs.len(), 2);
         for m in &msgs {
-            let tile = m.result.as_ref().unwrap();
+            assert_eq!(m.tier, Tier::Picks);
+            let tile = m
+                .result
+                .as_ref()
+                .unwrap()
+                .as_ref()
+                .expect("picks carry a tile");
             assert_eq!(tile.width.max(tile.height), TILE_LONG_EDGE);
             assert_eq!(tile.rgba.len(), (tile.width * tile.height * 4) as usize);
         }
-        assert_eq!(wakes.load(Ordering::SeqCst), 2);
         pipe.shutdown();
+        // Shutdown joined the workers, so each post-send wake has run.
+        assert_eq!(wakes.load(Ordering::SeqCst), 2);
 
         let cache = Cache::open(cache_dir.path()).unwrap();
         assert_eq!(cache.count(0xF00D_CAFE).unwrap(), (2, 0));
@@ -377,7 +436,7 @@ mod tests {
         pipe.submit(Tier::Picks, vec![b_job]);
         let msgs = collect(&rx, 1);
         assert_eq!(msgs.len(), 1);
-        let tile = msgs[0].result.as_ref().unwrap();
+        let tile = msgs[0].result.as_ref().unwrap().as_ref().unwrap();
         assert_eq!(tile.width.max(tile.height), TILE_LONG_EDGE);
         pipe.shutdown();
     }
@@ -412,7 +471,18 @@ mod tests {
             PathBuf::from("pick.jpg"),
             "the pick came out first"
         );
+        assert!(matches!(msgs[0].result, Ok(Some(_))));
+        assert_eq!(msgs.len(), 7);
+        for m in &msgs[1..] {
+            assert_eq!(m.tier, Tier::Rest);
+            assert!(
+                matches!(m.result, Ok(None)),
+                "rest-tier results carry no tile"
+            );
+        }
         pipe.shutdown();
+        let cache = Cache::open(cache_dir.path()).unwrap();
+        assert_eq!(cache.count(0xF00D_CAFE).unwrap(), (7, 0));
     }
 
     #[test]
@@ -451,6 +521,28 @@ mod tests {
         pipe.shutdown();
         let cache = Cache::open(cache_dir.path()).unwrap();
         assert_eq!(cache.count(0xF00D_CAFE).unwrap(), (0, 0));
-        let _ = SystemTime::now();
+    }
+
+    #[test]
+    fn a_missing_source_file_is_an_error_but_is_not_remembered() {
+        let drive = tempfile::tempdir().unwrap();
+        let cache_dir = tempfile::tempdir().unwrap();
+        std::fs::write(drive.path().join("gone.arw"), b"soon deleted").unwrap();
+        let gone = job(drive.path(), "gone.arw", FileKind::Raw);
+        std::fs::remove_file(drive.path().join("gone.arw")).unwrap();
+        let (tx, rx) = mpsc::channel();
+        let wake: Wake = Arc::new(|| {});
+        let pipe = Pipeline::start(cache_dir.path().to_path_buf(), 1, tx, wake);
+        pipe.submit(Tier::Picks, vec![gone]);
+        let msgs = collect(&rx, 1);
+        assert_eq!(msgs.len(), 1);
+        assert!(msgs[0].result.is_err(), "{:?}", msgs[0].result);
+        pipe.shutdown();
+        let cache = Cache::open(cache_dir.path()).unwrap();
+        assert_eq!(
+            cache.count(0xF00D_CAFE).unwrap(),
+            (0, 0),
+            "an IO error must not poison the cache"
+        );
     }
 }

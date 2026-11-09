@@ -9,12 +9,18 @@ fn real_arw_files_yield_a_large_jpeg_preview() {
         return;
     }
     let mut checked = 0;
-    for entry in std::fs::read_dir(dir).unwrap().flatten().take(3) {
-        let bytes = dv_preview::arw::embedded_jpeg(&entry.path()).unwrap();
+    let arws = std::fs::read_dir(dir)
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("arw")))
+        .take(3);
+    for path in arws {
+        let bytes = dv_preview::arw::embedded_jpeg(&path).unwrap();
         assert!(
             bytes.len() > 20_000,
             "{} preview is {} bytes",
-            entry.path().display(),
+            path.display(),
             bytes.len()
         );
         assert_eq!(&bytes[..2], &[0xFF, 0xD8]);
@@ -39,9 +45,9 @@ fn real_arw_and_jpg_become_512px_thumbnails() {
     let arw = std::fs::read_dir(raw)
         .unwrap()
         .flatten()
-        .next()
-        .unwrap()
-        .path();
+        .map(|e| e.path())
+        .find(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("arw")))
+        .unwrap();
     let started = std::time::Instant::now();
     let t = dv_preview::for_file(&arw, dv_preview::Kind::Raw).unwrap();
     eprintln!("ARW -> thumb in {:?}", started.elapsed());
@@ -94,4 +100,22 @@ fn real_largest_jpg_thumbs_within_the_per_megapixel_budget() {
     if !cfg!(debug_assertions) {
         assert!(per_mp <= 15.0, "{per_mp:.2} ms/MP");
     }
+}
+
+#[test]
+fn real_portrait_arw_thumb_is_upright() {
+    let arw = Path::new(r"F:\Client Work\2026.10.24 Dance Night\RAW\FR402121.ARW");
+    if !arw.is_file() {
+        eprintln!("skipping: {} not present", arw.display());
+        return;
+    }
+    let p = dv_preview::arw::embedded_preview(arw).unwrap();
+    eprintln!("FR402121.ARW IFD0 orientation {:?}", p.orientation);
+    let t = dv_preview::for_file(arw, dv_preview::Kind::Raw).unwrap();
+    assert!(
+        t.height > t.width,
+        "portrait frame should be taller than wide, got {}x{}",
+        t.width,
+        t.height
+    );
 }

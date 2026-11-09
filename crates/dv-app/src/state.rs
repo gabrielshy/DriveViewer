@@ -269,10 +269,13 @@ fn apply_preview(s: &mut State, m: PreviewMsg) -> bool {
         return false;
     }
     let state = match m.result {
-        Ok(tile) => match s.images.as_ref() {
+        Ok(Some(tile)) => match s.images.as_ref() {
             Some(images) => ThumbState::Ready(images.rgba(tile.width, tile.height, tile.rgba)),
-            None => ThumbState::Pending,
+            // No GPU image cache (a headless test): nothing visible changes.
+            None => return false,
         },
+        // A Rest-tier result: cached on disk, no tile shipped. A planned key stays Pending.
+        Ok(None) => return false,
         Err(_) => ThumbState::Failed,
     };
     s.thumbs.insert(key, state);
@@ -410,6 +413,7 @@ pub fn fixture(s: &mut State) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::previews::Tile;
     use std::sync::Arc;
 
     #[test]
@@ -643,6 +647,7 @@ mod tests {
         ptx.send(PreviewMsg {
             serial: 1,
             rel_path: PathBuf::from("x.jpg"),
+            tier: Tier::Rest,
             result: Err("nope".into()),
         })
         .unwrap();
@@ -651,5 +656,52 @@ mod tests {
             "a message for a file we never planned changes nothing"
         );
         assert!(s.thumbs.is_empty());
+    }
+
+    fn msg(rel: &str, tier: Tier, result: Result<Option<Tile>, String>) -> PreviewMsg {
+        PreviewMsg {
+            serial: 1,
+            rel_path: PathBuf::from(rel),
+            tier,
+            result,
+        }
+    }
+
+    #[test]
+    fn apply_preview_maps_each_result_shape() {
+        let mut s = State::default();
+        for rel in ["a.jpg", "b.jpg", "c.jpg"] {
+            s.thumbs
+                .insert((1, PathBuf::from(rel)), ThumbState::Pending);
+        }
+        // Rest-tier: no tile, the planned key stays Pending.
+        assert!(!apply_preview(&mut s, msg("a.jpg", Tier::Rest, Ok(None))));
+        assert!(matches!(
+            s.thumbs.get(&(1, PathBuf::from("a.jpg"))),
+            Some(ThumbState::Pending)
+        ));
+        // A tile without an ImageCache changes nothing visible.
+        let tile = Tile {
+            width: 1,
+            height: 1,
+            rgba: vec![0, 0, 0, 255],
+        };
+        assert!(!apply_preview(
+            &mut s,
+            msg("b.jpg", Tier::Picks, Ok(Some(tile)))
+        ));
+        assert!(matches!(
+            s.thumbs.get(&(1, PathBuf::from("b.jpg"))),
+            Some(ThumbState::Pending)
+        ));
+        // An error fails the tile.
+        assert!(apply_preview(
+            &mut s,
+            msg("c.jpg", Tier::Picks, Err("bad".into()))
+        ));
+        assert!(matches!(
+            s.thumbs.get(&(1, PathBuf::from("c.jpg"))),
+            Some(ThumbState::Failed)
+        ));
     }
 }

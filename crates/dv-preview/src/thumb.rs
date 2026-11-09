@@ -22,16 +22,27 @@ pub struct Thumb {
     pub jpeg: Vec<u8>,
 }
 
-fn decode_upright(bytes: &[u8]) -> Result<DynamicImage, PreviewError> {
+/// `fallback` (EXIF 1..=8) applies only when the image carries no orientation of its own.
+fn fallback_orientation(fallback: Option<u8>) -> Orientation {
+    fallback
+        .and_then(Orientation::from_exif)
+        .unwrap_or(Orientation::NoTransforms)
+}
+
+fn decode_upright(bytes: &[u8], fallback: Option<u8>) -> Result<DynamicImage, PreviewError> {
     let reader = ImageReader::new(Cursor::new(bytes))
         .with_guessed_format()
         .map_err(|e| PreviewError::BadJpeg(e.to_string()))?;
     let mut decoder = reader
         .into_decoder()
         .map_err(|e| PreviewError::BadJpeg(e.to_string()))?;
+    // `orientation()` reports NoTransforms both for "no EXIF" and for an explicit 1, so read
+    // the EXIF chunk itself to decide whether the fallback applies.
     let orientation = decoder
-        .orientation()
-        .map_err(|e| PreviewError::BadJpeg(e.to_string()))?;
+        .exif_metadata()
+        .map_err(|e| PreviewError::BadJpeg(e.to_string()))?
+        .and_then(|chunk| Orientation::from_exif_chunk(&chunk))
+        .unwrap_or_else(|| fallback_orientation(fallback));
     let mut img =
         DynamicImage::from_decoder(decoder).map_err(|e| PreviewError::BadJpeg(e.to_string()))?;
     img.apply_orientation(orientation);
@@ -40,7 +51,11 @@ fn decode_upright(bytes: &[u8]) -> Result<DynamicImage, PreviewError> {
 
 /// Decode at the smallest DCT scale (1, 1/2, 1/4, 1/8) that keeps the longer side at or above
 /// `long_edge`, then turn upright. Far less work and memory than a full-size decode.
-pub(crate) fn decode_scaled(r: impl Read, long_edge: u32) -> Result<DynamicImage, PreviewError> {
+pub(crate) fn decode_scaled(
+    r: impl Read,
+    long_edge: u32,
+    fallback: Option<u8>,
+) -> Result<DynamicImage, PreviewError> {
     let bad = |e: jpeg_decoder::Error| PreviewError::BadJpeg(e.to_string());
     let mut decoder = jpeg_decoder::Decoder::new(r);
     decoder.read_info().map_err(bad)?;
@@ -72,15 +87,17 @@ pub(crate) fn decode_scaled(r: impl Read, long_edge: u32) -> Result<DynamicImage
             DynamicImage::ImageLuma8(ImageBuffer::from_raw(ow, oh, pixels).ok_or_else(mismatch)?)
         }
         jpeg_decoder::PixelFormat::CMYK32 => {
-            // jpeg-decoder returns Adobe-style inverted CMYK (255 = no ink), so the RGB value is
-            // simply c * k / 255. The textbook 255 - c * k / 255 is wrong for this decoder.
+            // jpeg-decoder 0.3 already un-inverts Adobe CMYK (its color_convert_line_cmyk
+            // writes 255 - c etc.), so these are standard CMYK values where 0 means no ink:
+            // R = (255 - c) * (255 - k) / 255, and likewise G from m and B from y.
+            // Untested on a real CMYK file: no fixture is available.
             let rgb: Vec<u8> = pixels
                 .as_chunks::<4>()
                 .0
                 .iter()
                 .flat_map(|p| {
-                    let k = u32::from(p[3]);
-                    [0, 1, 2].map(|i| (u32::from(p[i]) * k / 255) as u8)
+                    let k = 255 - u32::from(p[3]);
+                    [0, 1, 2].map(|i| ((255 - u32::from(p[i])) * k / 255) as u8)
                 })
                 .collect();
             DynamicImage::ImageRgb8(ImageBuffer::from_raw(ow, oh, rgb).ok_or_else(mismatch)?)
@@ -92,6 +109,7 @@ pub(crate) fn decode_scaled(r: impl Read, long_edge: u32) -> Result<DynamicImage
     let orientation = decoder
         .exif_data()
         .and_then(crate::exif::orientation)
+        .or(fallback)
         .and_then(Orientation::from_exif);
     if let Some(o) = orientation {
         img.apply_orientation(o);
@@ -100,10 +118,14 @@ pub(crate) fn decode_scaled(r: impl Read, long_edge: u32) -> Result<DynamicImage
 }
 
 /// Fast path first; anything `jpeg-decoder` rejects goes through the general decoder.
-fn decode_for_thumb(bytes: &[u8], long_edge: u32) -> Result<DynamicImage, PreviewError> {
-    decode_scaled(Cursor::new(bytes), long_edge).or_else(|e| {
+fn decode_for_thumb(
+    bytes: &[u8],
+    long_edge: u32,
+    fallback: Option<u8>,
+) -> Result<DynamicImage, PreviewError> {
+    decode_scaled(Cursor::new(bytes), long_edge, fallback).or_else(|e| {
         log_fallback(&e);
-        decode_upright(bytes)
+        decode_upright(bytes, fallback)
     })
 }
 
@@ -128,7 +150,17 @@ fn shrink(img: &DynamicImage, long_edge: u32) -> DynamicImage {
 
 /// Decode, turn upright, shrink to `long_edge` on the longer side, re-encode as JPEG.
 pub fn make(bytes: &[u8], long_edge: u32) -> Result<Thumb, PreviewError> {
-    finish(decode_for_thumb(bytes, long_edge)?, long_edge)
+    make_with_orientation(bytes, long_edge, None)
+}
+
+/// Like `make`, but if the JPEG has no EXIF orientation of its own, `fallback` (EXIF 1..=8,
+/// e.g. from an ARW's IFD0) turns it upright instead.
+pub(crate) fn make_with_orientation(
+    bytes: &[u8],
+    long_edge: u32,
+    fallback: Option<u8>,
+) -> Result<Thumb, PreviewError> {
+    finish(decode_for_thumb(bytes, long_edge, fallback)?, long_edge)
 }
 
 /// Like `make`, but streams from a reader so a large file is never held whole in memory.
@@ -137,14 +169,14 @@ pub fn make_from_reader<R: BufRead + Seek>(
     mut r: R,
     long_edge: u32,
 ) -> Result<Thumb, PreviewError> {
-    let img = match decode_scaled(&mut r, long_edge) {
+    let img = match decode_scaled(&mut r, long_edge, None) {
         Ok(img) => img,
         Err(e) => {
             log_fallback(&e);
             r.seek(SeekFrom::Start(0))?;
             let mut bytes = Vec::new();
             r.read_to_end(&mut bytes)?;
-            decode_upright(&bytes)?
+            decode_upright(&bytes, None)?
         }
     };
     finish(img, long_edge)
@@ -166,7 +198,7 @@ fn finish(img: DynamicImage, long_edge: u32) -> Result<Thumb, PreviewError> {
 
 /// Decode a (thumbnail) JPEG to straight-alpha RGBA shrunk to `long_edge`, for the GPU.
 pub fn tile_rgba(jpeg: &[u8], long_edge: u32) -> Result<(u32, u32, Vec<u8>), PreviewError> {
-    let img = decode_for_thumb(jpeg, long_edge)?;
+    let img = decode_for_thumb(jpeg, long_edge, None)?;
     let small = shrink(&img, long_edge).to_rgba8();
     let (w, h) = small.dimensions();
     Ok((w, h, small.into_raw()))
@@ -239,7 +271,7 @@ mod tests {
 
     #[test]
     fn decode_scaled_picks_a_reduced_scale_above_the_long_edge() {
-        let img = decode_scaled(Cursor::new(photo(4000, 3000)), 512).unwrap();
+        let img = decode_scaled(Cursor::new(photo(4000, 3000)), 512, None).unwrap();
         let long = img.width().max(img.height());
         assert!((512..=1000).contains(&long), "long side {long}");
         let rgb = img.to_rgb8();
@@ -259,7 +291,7 @@ mod tests {
 
     #[test]
     fn decode_scaled_rejects_garbage() {
-        assert!(decode_scaled(Cursor::new(b"nope"), 512).is_err());
+        assert!(decode_scaled(Cursor::new(b"nope"), 512, None).is_err());
     }
 
     #[test]
@@ -300,7 +332,7 @@ mod tests {
         tiff.extend_from_slice(&6u16.to_le_bytes());
         tiff.extend_from_slice(&[0, 0]);
         tiff.extend_from_slice(&0u32.to_le_bytes());
-        let mut seg = b"Exif  ".to_vec();
+        let mut seg = b"Exif\0\0".to_vec();
         seg.extend_from_slice(&tiff);
         let len = (seg.len() + 2) as u16;
         let mut bytes = vec![0xFF, 0xD8, 0xFF, 0xE1];
@@ -313,7 +345,26 @@ mod tests {
 
     #[test]
     fn decode_scaled_leaves_a_small_image_alone() {
-        let img = decode_scaled(Cursor::new(photo(300, 200)), 512).unwrap();
+        let img = decode_scaled(Cursor::new(photo(300, 200)), 512, None).unwrap();
         assert_eq!((img.width(), img.height()), (300, 200));
+    }
+
+    #[test]
+    fn fallback_orientation_rotates_a_jpeg_without_exif() {
+        let t = make_with_orientation(&photo(400, 200), 512, Some(6)).unwrap();
+        assert_eq!((t.width, t.height), (200, 400));
+        let t = make_with_orientation(&photo(400, 200), 512, None).unwrap();
+        assert_eq!((t.width, t.height), (400, 200));
+    }
+
+    #[test]
+    fn fallback_orientation_applies_on_the_full_decoder_path() {
+        let img = ImageBuffer::from_fn(64, 32, |_, _| Rgb([10u8, 200, 10]));
+        let mut png = Cursor::new(Vec::new());
+        DynamicImage::ImageRgb8(img)
+            .write_to(&mut png, image::ImageFormat::Png)
+            .unwrap();
+        let t = make_with_orientation(&png.into_inner(), 512, Some(8)).unwrap();
+        assert_eq!((t.width, t.height), (32, 64));
     }
 }

@@ -10,5 +10,4 @@ jpeg-decoder = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }
-jpeg-decoder = { workspace = true }
 image = { workspace = true, features = ["png"] }
