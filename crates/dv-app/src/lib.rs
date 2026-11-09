@@ -1,12 +1,12 @@
 //! DriveViewer: the Rune app crate. Everything that knows about Rune lives here.
 
 pub mod format;
+pub mod state;
 pub mod theme;
 
-use rune::{AppSpec, Cx, El, col, oklch, text};
+pub use state::{State, fixture, poll, setup};
 
-#[derive(Default)]
-pub struct State;
+use rune::{AppSpec, Cx, El, col, oklch, text};
 
 pub fn view(_s: &State, _cx: &mut Cx<State>) -> El {
     col()
