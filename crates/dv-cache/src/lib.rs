@@ -1,1 +1,309 @@
-//! Thumbnail cache. Filled in by Task 4.
+//! Thumbnails and their index, on the laptop, never on the drive. Keyed by the drive's volume
+//! serial and the file's path relative to the drive root; a row is valid only while the file's
+//! size and modified time match.
+
+use std::fmt;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use dv_preview::Thumb;
+use rusqlite::{Connection, OptionalExtension, params};
+
+#[derive(Debug)]
+pub enum CacheError {
+    Io(std::io::Error),
+    Db(rusqlite::Error),
+}
+
+impl fmt::Display for CacheError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            CacheError::Io(e) => write!(f, "cache io: {e}"),
+            CacheError::Db(e) => write!(f, "cache db: {e}"),
+        }
+    }
+}
+impl std::error::Error for CacheError {}
+impl From<std::io::Error> for CacheError {
+    fn from(e: std::io::Error) -> Self {
+        CacheError::Io(e)
+    }
+}
+impl From<rusqlite::Error> for CacheError {
+    fn from(e: rusqlite::Error) -> Self {
+        CacheError::Db(e)
+    }
+}
+
+pub struct FileKey<'a> {
+    pub serial: u32,
+    pub rel_path: &'a Path,
+    pub size: u64,
+    pub modified: SystemTime,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Lookup {
+    Hit(PathBuf),
+    Failed,
+    Miss,
+}
+
+pub struct Cache {
+    dir: PathBuf,
+    db: Connection,
+}
+
+const SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS files (
+    drive_serial   INTEGER NOT NULL,
+    rel_path       TEXT    NOT NULL,
+    size           INTEGER NOT NULL,
+    modified_ns    INTEGER NOT NULL,
+    state          TEXT    NOT NULL CHECK (state IN ('ok', 'failed')),
+    width          INTEGER,
+    height         INTEGER,
+    reason         TEXT,
+    updated_ns     INTEGER NOT NULL,
+    PRIMARY KEY (drive_serial, rel_path)
+);
+";
+
+fn ns(t: SystemTime) -> i64 {
+    t.duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos() as i64)
+        .unwrap_or(0)
+}
+
+/// exFAT and NTFS are case-insensitive, so the key is too.
+fn path_key(rel_path: &Path) -> String {
+    rel_path.to_string_lossy().replace('/', "\\").to_lowercase()
+}
+
+impl Cache {
+    /// `%LOCALAPPDATA%\DriveViewer` on Windows; the platform's local data dir elsewhere.
+    pub fn default_dir() -> Option<PathBuf> {
+        directories::BaseDirs::new().map(|b| b.data_local_dir().join("DriveViewer"))
+    }
+
+    pub fn open(dir: &Path) -> Result<Cache, CacheError> {
+        fs::create_dir_all(dir.join("thumbs"))?;
+        let db = Connection::open(dir.join("index.sqlite"))?;
+        db.pragma_update(None, "journal_mode", "WAL")?;
+        db.pragma_update(None, "synchronous", "NORMAL")?;
+        db.execute_batch(SCHEMA)?;
+        Ok(Cache {
+            dir: dir.to_path_buf(),
+            db,
+        })
+    }
+
+    pub fn thumb_path(&self, serial: u32, rel_path: &Path) -> PathBuf {
+        let hash = blake3::hash(path_key(rel_path).as_bytes()).to_hex();
+        self.dir
+            .join("thumbs")
+            .join(format!("{serial:08X}"))
+            .join(format!("{hash}.jpg"))
+    }
+
+    pub fn lookup(&self, key: &FileKey) -> Result<Lookup, CacheError> {
+        let row: Option<(i64, i64, String)> = self
+            .db
+            .query_row(
+                "SELECT size, modified_ns, state FROM files WHERE drive_serial = ?1 AND rel_path = ?2",
+                params![key.serial as i64, path_key(key.rel_path)],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+        let Some((size, modified_ns, state)) = row else {
+            return Ok(Lookup::Miss);
+        };
+        if size != key.size as i64 || modified_ns != ns(key.modified) {
+            return Ok(Lookup::Miss);
+        }
+        if state == "failed" {
+            return Ok(Lookup::Failed);
+        }
+        let path = self.thumb_path(key.serial, key.rel_path);
+        if path.is_file() {
+            Ok(Lookup::Hit(path))
+        } else {
+            Ok(Lookup::Miss)
+        }
+    }
+
+    pub fn store(&mut self, key: &FileKey, thumb: &Thumb) -> Result<PathBuf, CacheError> {
+        let path = self.thumb_path(key.serial, key.rel_path);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let tmp = path.with_extension(format!("tmp-{}", std::process::id()));
+        fs::write(&tmp, &thumb.jpeg)?;
+        fs::rename(&tmp, &path)?;
+        self.db.execute(
+            "INSERT INTO files (drive_serial, rel_path, size, modified_ns, state, width, height, reason, updated_ns)
+             VALUES (?1, ?2, ?3, ?4, 'ok', ?5, ?6, NULL, ?7)
+             ON CONFLICT(drive_serial, rel_path) DO UPDATE SET
+               size = excluded.size, modified_ns = excluded.modified_ns, state = 'ok',
+               width = excluded.width, height = excluded.height, reason = NULL, updated_ns = excluded.updated_ns",
+            params![key.serial as i64, path_key(key.rel_path), key.size as i64, ns(key.modified), thumb.width, thumb.height, ns(SystemTime::now())],
+        )?;
+        Ok(path)
+    }
+
+    pub fn record_failed(&mut self, key: &FileKey, reason: &str) -> Result<(), CacheError> {
+        self.db.execute(
+            "INSERT INTO files (drive_serial, rel_path, size, modified_ns, state, width, height, reason, updated_ns)
+             VALUES (?1, ?2, ?3, ?4, 'failed', NULL, NULL, ?5, ?6)
+             ON CONFLICT(drive_serial, rel_path) DO UPDATE SET
+               size = excluded.size, modified_ns = excluded.modified_ns, state = 'failed',
+               width = NULL, height = NULL, reason = excluded.reason, updated_ns = excluded.updated_ns",
+            params![key.serial as i64, path_key(key.rel_path), key.size as i64, ns(key.modified), reason, ns(SystemTime::now())],
+        )?;
+        Ok(())
+    }
+
+    /// `(ok, failed)` rows for one drive.
+    pub fn count(&self, serial: u32) -> Result<(u64, u64), CacheError> {
+        let ok: i64 = self.db.query_row(
+            "SELECT COUNT(*) FROM files WHERE drive_serial = ?1 AND state = 'ok'",
+            params![serial as i64],
+            |r| r.get(0),
+        )?;
+        let failed: i64 = self.db.query_row(
+            "SELECT COUNT(*) FROM files WHERE drive_serial = ?1 AND state = 'failed'",
+            params![serial as i64],
+            |r| r.get(0),
+        )?;
+        Ok((ok as u64, failed as u64))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    fn thumb() -> Thumb {
+        Thumb {
+            width: 4,
+            height: 3,
+            jpeg: vec![0xFF, 0xD8, 1, 2, 3, 0xFF, 0xD9],
+        }
+    }
+
+    fn key(rel: &Path, size: u64, secs: u64) -> FileKey<'_> {
+        FileKey {
+            serial: 0xF00D_CAFE,
+            rel_path: rel,
+            size,
+            modified: UNIX_EPOCH + Duration::from_secs(secs),
+        }
+    }
+
+    #[test]
+    fn open_creates_the_layout_and_an_empty_index() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Cache::open(dir.path()).unwrap();
+        assert!(dir.path().join("index.sqlite").is_file());
+        assert!(dir.path().join("thumbs").is_dir());
+        assert_eq!(cache.count(0xF00D_CAFE).unwrap(), (0, 0));
+    }
+
+    #[test]
+    fn store_then_lookup_hits_with_the_same_size_and_mtime() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cache = Cache::open(dir.path()).unwrap();
+        let rel = Path::new("Client Work\\2026.10.24 Dance Night\\RAW\\FR405485.ARW");
+        let path = cache
+            .store(&key(rel, 51_000_000, 1_700_000_000), &thumb())
+            .unwrap();
+        assert!(path.is_file());
+        assert_eq!(fs::read(&path).unwrap(), thumb().jpeg);
+        assert_eq!(
+            cache.lookup(&key(rel, 51_000_000, 1_700_000_000)).unwrap(),
+            Lookup::Hit(path.clone())
+        );
+        assert_eq!(cache.count(0xF00D_CAFE).unwrap(), (1, 0));
+    }
+
+    #[test]
+    fn a_changed_size_or_mtime_is_a_miss() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cache = Cache::open(dir.path()).unwrap();
+        let rel = Path::new("a.jpg");
+        cache.store(&key(rel, 10, 100), &thumb()).unwrap();
+        assert_eq!(cache.lookup(&key(rel, 11, 100)).unwrap(), Lookup::Miss);
+        assert_eq!(cache.lookup(&key(rel, 10, 101)).unwrap(), Lookup::Miss);
+        assert_eq!(
+            cache.lookup(&key(Path::new("b.jpg"), 10, 100)).unwrap(),
+            Lookup::Miss
+        );
+    }
+
+    #[test]
+    fn a_missing_thumb_file_is_a_miss_even_with_a_row() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cache = Cache::open(dir.path()).unwrap();
+        let rel = Path::new("a.jpg");
+        let path = cache.store(&key(rel, 10, 100), &thumb()).unwrap();
+        fs::remove_file(&path).unwrap();
+        assert_eq!(cache.lookup(&key(rel, 10, 100)).unwrap(), Lookup::Miss);
+    }
+
+    #[test]
+    fn failed_is_remembered_until_the_file_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cache = Cache::open(dir.path()).unwrap();
+        let rel = Path::new("broken.arw");
+        cache
+            .record_failed(&key(rel, 10, 100), "no embedded JPEG")
+            .unwrap();
+        assert_eq!(cache.lookup(&key(rel, 10, 100)).unwrap(), Lookup::Failed);
+        assert_eq!(cache.lookup(&key(rel, 10, 200)).unwrap(), Lookup::Miss);
+        assert_eq!(cache.count(0xF00D_CAFE).unwrap(), (0, 1));
+    }
+
+    #[test]
+    fn store_replaces_a_failed_row() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cache = Cache::open(dir.path()).unwrap();
+        let rel = Path::new("a.jpg");
+        cache.record_failed(&key(rel, 10, 100), "boom").unwrap();
+        cache.store(&key(rel, 10, 100), &thumb()).unwrap();
+        assert!(matches!(
+            cache.lookup(&key(rel, 10, 100)).unwrap(),
+            Lookup::Hit(_)
+        ));
+        assert_eq!(cache.count(0xF00D_CAFE).unwrap(), (1, 0));
+    }
+
+    #[test]
+    fn thumb_paths_are_per_drive_and_case_insensitive() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Cache::open(dir.path()).unwrap();
+        let a = cache.thumb_path(1, Path::new("X\\Photo.JPG"));
+        let b = cache.thumb_path(1, Path::new("x\\photo.jpg"));
+        let c = cache.thumb_path(2, Path::new("X\\Photo.JPG"));
+        assert_eq!(a, b, "exFAT and NTFS are case-insensitive");
+        assert_ne!(a, c);
+        assert!(a.starts_with(dir.path().join("thumbs").join("00000001")));
+        assert_eq!(a.extension().unwrap(), "jpg");
+    }
+
+    #[test]
+    fn reopening_sees_earlier_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let rel = Path::new("a.jpg");
+        {
+            let mut cache = Cache::open(dir.path()).unwrap();
+            cache.store(&key(rel, 10, 100), &thumb()).unwrap();
+        }
+        let cache = Cache::open(dir.path()).unwrap();
+        assert!(matches!(
+            cache.lookup(&key(rel, 10, 100)).unwrap(),
+            Lookup::Hit(_)
+        ));
+    }
+}
