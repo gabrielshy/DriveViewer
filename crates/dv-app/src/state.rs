@@ -24,7 +24,6 @@ pub struct DriveView {
 pub struct State {
     pub drives: Vec<DriveView>,
     rx: Option<Receiver<(u32, ScanMsg)>>,
-    wake: Option<Waker>,
 }
 
 impl State {
@@ -46,17 +45,20 @@ impl State {
 pub fn setup(s: &mut State, wake: Waker) {
     let (tx, rx) = mpsc::channel::<(u32, ScanMsg)>();
     s.rx = Some(rx);
-    s.wake = Some(wake.clone());
     for drive in dv_drives::candidates() {
         let serial = drive.serial;
         let (dtx, drx) = mpsc::channel::<ScanMsg>();
         // Tag each message with its serial on a tiny relay thread; the scanner stays generic.
+        // Wake again after forwarding: the scanner's own wake can fire before the relay has
+        // put the message on the shared channel, and a poll that finds it empty sleeps on.
         let relay_tx = tx.clone();
+        let relay_wake = wake.clone();
         std::thread::spawn(move || {
             for msg in drx {
                 if relay_tx.send((serial, msg)).is_err() {
                     break;
                 }
+                (*relay_wake)();
             }
         });
         scan_in_background(drive.root(), dtx, wake.clone());
@@ -92,6 +94,10 @@ pub fn apply(s: &mut State, serial: u32, msg: ScanMsg) {
 
 /// Before every frame. Drains every waiting message; true when any arrived.
 pub fn poll(s: &mut State, _now: f64, _tx: &mut Tx) -> bool {
+    drain(s)
+}
+
+fn drain(s: &mut State) -> bool {
     let Some(rx) = s.rx.as_ref() else {
         return false;
     };
@@ -236,6 +242,45 @@ mod tests {
         assert_eq!(tree.buckets.len(), 2);
         assert_eq!(tree.buckets[0].name, "Client Work");
         assert_eq!(s.drives[0].status, ScanStatus::Done);
+        assert_eq!(tree.buckets[0].projects.len(), 6);
+        assert_eq!(tree.buckets[1].name, "Gym");
+        assert_eq!(tree.buckets[1].projects.len(), 3);
+        assert_eq!(s.drives[0].drive.label, "Studio SSD");
+        assert_eq!(s.total_files(), tree.stats().files);
+    }
+
+    #[test]
+    fn drain_applies_channel_messages_once() {
+        let mut s = State::default();
+        assert!(!drain(&mut s));
+        s.drives.push(DriveView {
+            drive: Drive {
+                letter: 'F',
+                label: "SSD".into(),
+                serial: 9,
+                filesystem: "exFAT".into(),
+                total_bytes: 10,
+                free_bytes: 5,
+                removable: false,
+            },
+            tree: None,
+            progress: Progress::default(),
+            status: ScanStatus::Scanning,
+        });
+        let (tx, rx) = mpsc::channel();
+        s.rx = Some(rx);
+        tx.send((
+            9,
+            ScanMsg::Progress(Progress {
+                files: 7,
+                bytes: 70,
+                bucket_done: None,
+            }),
+        ))
+        .unwrap();
+        assert!(drain(&mut s));
+        assert_eq!(s.drives[0].progress.files, 7);
+        assert!(!drain(&mut s));
     }
 
     #[test]
@@ -275,6 +320,7 @@ mod tests {
         apply(&mut s, 42, ScanMsg::Done(tree));
         assert_eq!(s.drives[0].status, ScanStatus::Done);
         assert!(s.drives[0].tree.is_some());
+        assert_eq!(s.drives[0].progress.files, 0);
 
         apply(&mut s, 42, ScanMsg::Failed("boom".into()));
         assert_eq!(s.drives[0].status, ScanStatus::Failed("boom".into()));
