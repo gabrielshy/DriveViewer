@@ -1,12 +1,18 @@
 //! DriveViewer: the Rune app crate. Everything that knows about Rune lives here.
 
+pub mod format;
+pub mod theme;
+
 use rune::{AppSpec, Cx, El, col, oklch, text};
 
 #[derive(Default)]
 pub struct State;
 
 pub fn view(_s: &State, _cx: &mut Cx<State>) -> El {
-    col().w_full().h_full().center()
+    col()
+        .w_full()
+        .h_full()
+        .center()
         .fill(oklch(0.18, 0.0, 0.0))
         .child(text("DriveViewer").color(oklch(0.93, 0.0, 0.0)))
 }
