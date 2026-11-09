@@ -1,0 +1,16 @@
+[workspace]
+resolver = "2"
+members = ["crates/dv-app", "crates/dv-scan", "crates/dv-drives"]
+
+[workspace.package]
+edition = "2024"
+version = "0.1.0"
+license = "MIT"
+
+[workspace.dependencies]
+rune = { git = "https://github.com/anomalyco/rune", rev = "40c0aefa73e6b6d86a835fcd5ae46523dd3879bb" }
+tempfile = "3"
+
+[profile.release]
+opt-level = 3
+debug = false
