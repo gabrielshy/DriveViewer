@@ -50,6 +50,9 @@ pub struct State {
     prx: Option<Receiver<PreviewMsg>>,
     pipeline: Option<Pipeline>,
     images: Option<ImageCache>,
+    /// Test-only: every preview result in arrival order, planned or not.
+    #[cfg(test)]
+    pub(crate) preview_order: Vec<PathBuf>,
 }
 
 impl State {
@@ -238,6 +241,8 @@ fn drain(s: &mut State) -> bool {
 }
 
 fn apply_preview(s: &mut State, m: PreviewMsg) -> bool {
+    #[cfg(test)]
+    s.preview_order.push(m.rel_path.clone());
     let key = (m.serial, m.rel_path);
     if !s.thumbs.contains_key(&key) {
         // Not planned (a Rest-tier file we do not show yet, or a stale drive). Remember
@@ -568,20 +573,42 @@ mod tests {
         assert_eq!(picks.len(), 6);
         assert_eq!(picks[0], PathBuf::from("Gym\\Meet\\f00.ARW"));
         assert_eq!(picks[5], PathBuf::from("Gym\\Meet\\f19.ARW"));
+        let pick_set: HashSet<PathBuf> = picks.iter().cloned().collect();
         for p in picks {
             assert!(matches!(
                 s.thumbs.get(&(42, p.clone())),
                 Some(ThumbState::Pending)
             ));
         }
-        // 6 picks go first, 14 others follow; the test pipeline has no files to read, so it
-        // reports errors, which drain turns into Failed.
-        std::thread::sleep(std::time::Duration::from_millis(2000));
-        assert!(drain(&mut s));
-        assert!(matches!(
-            s.thumbs.get(&(42, PathBuf::from("Gym\\Meet\\f00.ARW"))),
-            Some(ThumbState::Failed)
-        ));
+        // 6 picks go first, 14 others follow; the test pipeline has no files to read, so every
+        // job reports an error. One worker means results arrive in processing order.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let first = (42, PathBuf::from(r"Gym\Meet\f00.ARW"));
+        while !matches!(s.thumbs.get(&first), Some(ThumbState::Failed))
+            || s.preview_order.len() < 20
+        {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out: f00 not Failed or only {} of 20 results arrived",
+                s.preview_order.len()
+            );
+            drain(&mut s);
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let head: HashSet<PathBuf> = s.preview_order[..6].iter().cloned().collect();
+        assert_eq!(head, pick_set, "the six picks must resolve first");
+        assert!(
+            s.preview_order[6..].iter().all(|p| !pick_set.contains(p)),
+            "no pick may resolve after the rest tier starts"
+        );
+    }
+
+    #[test]
+    fn plan_previews_ignores_unknown_serial() {
+        let mut s = State::default();
+        plan_previews(&mut s, 7);
+        assert!(s.picks.is_empty());
+        assert!(s.thumbs.is_empty());
     }
 
     #[test]
