@@ -1,0 +1,376 @@
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+
+use crate::date::{Date, date_in_name};
+use crate::kind::{FileKind, kind_of};
+
+/// Folders at a drive root that are the OS's, never the user's.
+pub const SKIP_DIRS: [&str; 5] = [
+    "$RECYCLE.BIN",
+    "System Volume Information",
+    ".Spotlight-V100",
+    ".fseventsd",
+    ".Trashes",
+];
+
+/// How often `scan` reports progress, in files.
+const PROGRESS_EVERY: u64 = 500;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Stats {
+    pub files: u64,
+    pub bytes: u64,
+    pub photos: u64,
+    pub raws: u64,
+    pub videos: u64,
+    pub others: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Project {
+    pub name: String,
+    pub path: PathBuf,
+    pub date: Option<Date>,
+    pub stats: Stats,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Bucket {
+    pub name: String,
+    pub path: PathBuf,
+    pub projects: Vec<Project>,
+    /// Files sitting directly in the bucket, not in a project folder.
+    pub loose: Stats,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Tree {
+    pub root: PathBuf,
+    pub buckets: Vec<Bucket>,
+    /// Files sitting at the drive root.
+    pub loose: Stats,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Progress {
+    pub files: u64,
+    pub bytes: u64,
+    /// Set when a whole bucket has just finished.
+    pub bucket_done: Option<String>,
+}
+
+impl Stats {
+    pub fn add(&mut self, kind: FileKind, bytes: u64) {
+        self.files += 1;
+        self.bytes += bytes;
+        match kind {
+            FileKind::Photo => self.photos += 1,
+            FileKind::Raw => self.raws += 1,
+            FileKind::Video => self.videos += 1,
+            FileKind::Other => self.others += 1,
+        }
+    }
+
+    pub fn merge(&mut self, other: &Stats) {
+        self.files += other.files;
+        self.bytes += other.bytes;
+        self.photos += other.photos;
+        self.raws += other.raws;
+        self.videos += other.videos;
+        self.others += other.others;
+    }
+}
+
+impl Bucket {
+    pub fn stats(&self) -> Stats {
+        let mut s = self.loose;
+        for p in &self.projects {
+            s.merge(&p.stats);
+        }
+        s
+    }
+}
+
+impl Tree {
+    pub fn stats(&self) -> Stats {
+        let mut s = self.loose;
+        for b in &self.buckets {
+            s.merge(&b.stats());
+        }
+        s
+    }
+}
+
+/// Counts files and bytes under `dir`, recursively, into `stats`. Unreadable entries are skipped.
+struct Walker<'a> {
+    on_progress: &'a mut dyn FnMut(Progress),
+    files: u64,
+    bytes: u64,
+}
+
+impl Walker<'_> {
+    fn tick(&mut self, bytes: u64) {
+        self.files += 1;
+        self.bytes += bytes;
+        if self.files.is_multiple_of(PROGRESS_EVERY) {
+            (self.on_progress)(Progress {
+                files: self.files,
+                bytes: self.bytes,
+                bucket_done: None,
+            });
+        }
+    }
+
+    fn bucket_done(&mut self, name: &str) {
+        (self.on_progress)(Progress {
+            files: self.files,
+            bytes: self.bytes,
+            bucket_done: Some(name.to_string()),
+        });
+    }
+
+    fn walk(&mut self, dir: &Path, stats: &mut Stats) {
+        let Ok(entries) = fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let Ok(ft) = entry.file_type() else { continue };
+            if ft.is_symlink() {
+                continue;
+            }
+            let path = entry.path();
+            if ft.is_dir() {
+                self.walk(&path, stats);
+            } else if let Ok(meta) = entry.metadata() {
+                let len = meta.len();
+                stats.add(kind_of(&path), len);
+                self.tick(len);
+            }
+        }
+    }
+}
+
+fn name_of(path: &Path) -> String {
+    path.file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default()
+}
+
+/// Walks `root`: its directories become buckets, their directories become projects, and
+/// everything below a project is counted into it. Calls `on_progress` every 500 files and
+/// once per finished bucket. Fails only if `root` itself cannot be read.
+pub fn scan(root: &Path, on_progress: &mut dyn FnMut(Progress)) -> io::Result<Tree> {
+    let mut walker = Walker {
+        on_progress,
+        files: 0,
+        bytes: 0,
+    };
+    let mut tree = Tree {
+        root: root.to_path_buf(),
+        buckets: Vec::new(),
+        loose: Stats::default(),
+    };
+
+    let mut top: Vec<fs::DirEntry> = fs::read_dir(root)?.flatten().collect();
+    top.sort_by_key(|e| e.file_name().to_string_lossy().to_lowercase());
+
+    for entry in top {
+        let name = name_of(&entry.path());
+        let Ok(ft) = entry.file_type() else { continue };
+        if ft.is_symlink() || SKIP_DIRS.contains(&name.as_str()) {
+            continue;
+        }
+        if !ft.is_dir() {
+            if let Ok(meta) = entry.metadata() {
+                tree.loose.add(kind_of(&entry.path()), meta.len());
+                walker.tick(meta.len());
+            }
+            continue;
+        }
+
+        let mut bucket = Bucket {
+            name: name.clone(),
+            path: entry.path(),
+            projects: Vec::new(),
+            loose: Stats::default(),
+        };
+        if let Ok(children) = fs::read_dir(&bucket.path) {
+            for child in children.flatten() {
+                let Ok(cft) = child.file_type() else { continue };
+                if cft.is_symlink() {
+                    continue;
+                }
+                let cpath = child.path();
+                if cft.is_dir() {
+                    let mut stats = Stats::default();
+                    walker.walk(&cpath, &mut stats);
+                    let pname = name_of(&cpath);
+                    bucket.projects.push(Project {
+                        date: date_in_name(&pname),
+                        name: pname,
+                        path: cpath,
+                        stats,
+                    });
+                } else if let Ok(meta) = child.metadata() {
+                    bucket.loose.add(kind_of(&cpath), meta.len());
+                    walker.tick(meta.len());
+                }
+            }
+        }
+        bucket.projects.sort_by(|a, b| match (a.date, b.date) {
+            (Some(x), Some(y)) => y.cmp(&x),
+            (Some(_), None) => std::cmp::Ordering::Less,
+            (None, Some(_)) => std::cmp::Ordering::Greater,
+            (None, None) => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
+        });
+        walker.bucket_done(&name);
+        tree.buckets.push(bucket);
+    }
+    Ok(tree)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs::File;
+    use std::io::Write;
+
+    fn touch(path: &Path, bytes: usize) {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let mut f = File::create(path).unwrap();
+        f.write_all(&vec![0u8; bytes]).unwrap();
+    }
+
+    fn fixture() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        let r = dir.path();
+        touch(&r.join("READ ME.txt"), 97);
+        touch(
+            &r.join("Client Work/2026.10.24 Dance Night/edit-1.jpg"),
+            1000,
+        );
+        touch(
+            &r.join("Client Work/2026.10.24 Dance Night/RAW/FR1.ARW"),
+            5000,
+        );
+        touch(
+            &r.join("Client Work/2026.10.24 Dance Night/RAW/FR2.ARW"),
+            5000,
+        );
+        touch(
+            &r.join("Client Work/2026.10.24 Dance Night/Video/C1.MP4"),
+            20000,
+        );
+        touch(&r.join("Client Work/2026.10.10 Marina Wedding/a.jpg"), 300);
+        touch(&r.join("Client Work/MetroPowerlifting/b.jpg"), 300);
+        touch(&r.join("Client Work/stray.jpg"), 10);
+        touch(&r.join("Gym/2026.10.21 220kg Deadlift/C9.MP4"), 7000);
+        touch(&r.join("$RECYCLE.BIN/S-1-5/junk.bin"), 999);
+        touch(&r.join("System Volume Information/x.bin"), 999);
+        dir
+    }
+
+    #[test]
+    fn buckets_are_top_level_dirs_minus_system_ones() {
+        let dir = fixture();
+        let tree = scan(dir.path(), &mut |_| {}).unwrap();
+        let names: Vec<&str> = tree.buckets.iter().map(|b| b.name.as_str()).collect();
+        assert_eq!(names, vec!["Client Work", "Gym"]);
+        assert_eq!(tree.loose.files, 1);
+        assert_eq!(tree.loose.bytes, 97);
+    }
+
+    #[test]
+    fn projects_carry_recursive_stats_and_dates() {
+        let dir = fixture();
+        let tree = scan(dir.path(), &mut |_| {}).unwrap();
+        let client = &tree.buckets[0];
+        let dance = client
+            .projects
+            .iter()
+            .find(|p| p.name == "2026.10.24 Dance Night")
+            .unwrap();
+        assert_eq!(
+            dance.date,
+            Some(Date {
+                year: 2026,
+                month: 10,
+                day: 24
+            })
+        );
+        assert_eq!(
+            dance.stats,
+            Stats {
+                files: 4,
+                bytes: 31000,
+                photos: 1,
+                raws: 2,
+                videos: 1,
+                others: 0
+            }
+        );
+        assert_eq!(
+            client.loose,
+            Stats {
+                files: 1,
+                bytes: 10,
+                photos: 1,
+                raws: 0,
+                videos: 0,
+                others: 0
+            }
+        );
+        assert_eq!(client.stats().files, 1 + 4 + 1 + 1);
+    }
+
+    #[test]
+    fn projects_sort_newest_first_then_undated_by_name() {
+        let dir = fixture();
+        let tree = scan(dir.path(), &mut |_| {}).unwrap();
+        let names: Vec<&str> = tree.buckets[0]
+            .projects
+            .iter()
+            .map(|p| p.name.as_str())
+            .collect();
+        assert_eq!(
+            names,
+            vec![
+                "2026.10.24 Dance Night",
+                "2026.10.10 Marina Wedding",
+                "MetroPowerlifting"
+            ]
+        );
+    }
+
+    #[test]
+    fn tree_stats_sum_everything_counted() {
+        let dir = fixture();
+        let tree = scan(dir.path(), &mut |_| {}).unwrap();
+        let all = tree.stats();
+        assert_eq!(all.files, 9);
+        assert_eq!(
+            all.bytes,
+            97 + 1000 + 5000 + 5000 + 20000 + 300 + 300 + 10 + 7000
+        );
+    }
+
+    #[test]
+    fn progress_reports_each_bucket_done() {
+        let dir = fixture();
+        let mut done = Vec::new();
+        scan(dir.path(), &mut |p| {
+            if let Some(b) = p.bucket_done {
+                done.push(b);
+            }
+        })
+        .unwrap();
+        assert_eq!(done, vec!["Client Work".to_string(), "Gym".to_string()]);
+    }
+
+    #[test]
+    fn missing_root_is_an_error() {
+        let err = scan(Path::new("Z:/definitely/not/here"), &mut |_| {});
+        assert!(err.is_err());
+    }
+}
