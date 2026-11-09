@@ -139,6 +139,7 @@ mod tests {
             path: PathBuf::new(),
             date,
             stats: Stats::default(),
+            files: Vec::new(),
         }
     }
 

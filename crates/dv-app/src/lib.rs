@@ -1,6 +1,7 @@
 //! DriveViewer: the Rune app crate. Everything that knows about Rune lives here.
 
 pub mod format;
+pub mod previews;
 pub mod state;
 pub mod theme;
 pub mod view;

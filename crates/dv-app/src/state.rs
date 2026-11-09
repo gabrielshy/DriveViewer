@@ -142,6 +142,7 @@ fn proj(bucket: &str, name: &str, date: Option<(i32, u32, u32)>, stats: Stats) -
             day: d,
         }),
         stats,
+        files: Vec::new(),
     }
 }
 
