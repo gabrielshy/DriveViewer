@@ -43,6 +43,10 @@ impl State {
 /// Runs once, before the first frame. Lists drives and starts one scan per drive. Messages
 /// carry the drive's serial so one channel serves every scan.
 pub fn setup(s: &mut State, wake: Waker) {
+    // A scene (e.g. fixture) already populated the state; skip real drive enumeration.
+    if !s.drives.is_empty() {
+        return;
+    }
     let (tx, rx) = mpsc::channel::<(u32, ScanMsg)>();
     s.rx = Some(rx);
     for drive in dv_drives::candidates() {
@@ -247,6 +251,16 @@ mod tests {
         assert_eq!(tree.buckets[1].projects.len(), 3);
         assert_eq!(s.drives[0].drive.label, "Studio SSD");
         assert_eq!(s.total_files(), tree.stats().files);
+    }
+
+    #[test]
+    fn setup_skips_enumeration_when_scene_populated_state() {
+        let mut s = State::default();
+        fixture(&mut s);
+        let wake: rune::Waker = std::sync::Arc::new(|| {});
+        setup(&mut s, wake);
+        assert_eq!(s.drives.len(), 1);
+        assert_eq!(s.drives[0].drive.label, "Studio SSD");
     }
 
     #[test]

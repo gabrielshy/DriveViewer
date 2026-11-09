@@ -73,7 +73,14 @@ fn drive_card(d: &DriveView) -> El {
             row()
                 .justify_between()
                 .gap(8.0)
-                .child(text(label).font(theme::UI_MED).color(p.text).truncate())
+                .child(
+                    text(label)
+                        .font(theme::UI_MED)
+                        .color(p.text)
+                        .truncate()
+                        .grow(1.0)
+                        .min_w(0.0),
+                )
                 .child(
                     text(format!("{}:", d.drive.letter))
                         .font(theme::MONO)
