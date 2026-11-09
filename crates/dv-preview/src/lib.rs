@@ -1,6 +1,7 @@
 //! Turns a photo on a drive into a small thumbnail with as little IO as possible.
 
 pub mod arw;
+pub(crate) mod exif;
 
 use std::fmt;
 

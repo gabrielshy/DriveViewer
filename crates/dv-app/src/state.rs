@@ -212,6 +212,18 @@ pub fn plan_previews(s: &mut State, serial: u32) {
     for rel in pending {
         s.thumbs.entry((serial, rel)).or_insert(ThumbState::Pending);
     }
+    if std::env::var_os("DV_TIMING").is_some() {
+        let raw = pick_jobs
+            .iter()
+            .filter(|j| j.entry.kind == FileKind::Raw)
+            .count();
+        eprintln!(
+            "dv: picks planned: {} files ({} raw, {} photo)",
+            pick_jobs.len(),
+            raw,
+            pick_jobs.len() - raw
+        );
+    }
     if let Some(p) = s.pipeline.as_ref() {
         p.submit(Tier::Picks, pick_jobs);
         p.submit(Tier::Rest, rest_jobs);

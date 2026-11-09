@@ -8,32 +8,12 @@ use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::path::Path;
 
 use crate::PreviewError;
+use crate::exif::Endian;
 
 const TAG_JPEG_OFFSET: u16 = 0x0201;
 const TAG_JPEG_LENGTH: u16 = 0x0202;
 /// Previews larger than this are not thumbnails; refuse rather than allocate.
 const MAX_PREVIEW_BYTES: u32 = 64 * 1024 * 1024;
-
-#[derive(Clone, Copy)]
-enum Endian {
-    Little,
-    Big,
-}
-
-impl Endian {
-    fn u16(self, b: [u8; 2]) -> u16 {
-        match self {
-            Endian::Little => u16::from_le_bytes(b),
-            Endian::Big => u16::from_be_bytes(b),
-        }
-    }
-    fn u32(self, b: [u8; 4]) -> u32 {
-        match self {
-            Endian::Little => u32::from_le_bytes(b),
-            Endian::Big => u32::from_be_bytes(b),
-        }
-    }
-}
 
 /// The embedded preview JPEG of the ARW at `path`.
 pub fn embedded_jpeg(path: &Path) -> Result<Vec<u8>, PreviewError> {

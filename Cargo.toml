@@ -13,6 +13,7 @@ tempfile = "3"
 image = { version = "0.25", default-features = false, features = ["jpeg"] }
 rusqlite = { version = "0.41", features = ["bundled"] }
 blake3 = "1"
+jpeg-decoder = { version = "0.3", default-features = false }
 directories = "6"
 
 [profile.release]
@@ -22,4 +23,9 @@ debug = false
 # Dev builds keep our own crates quick to compile but optimize dependencies, so JPEG decoding
 # in `cargo run` is close to release speed (measured: 135 ms vs 6 s per 20 MB JPG otherwise).
 [profile.dev.package."*"]
+opt-level = 3
+
+# jpeg-decoder is generic over its reader, so it is compiled inside dv-preview; keep that crate
+# optimized too or decoding in `cargo run` is about 9x slower (2.5 s vs 0.29 s per 20 MB JPG).
+[profile.dev.package.dv-preview]
 opt-level = 3

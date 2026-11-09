@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 image = { workspace = true }
+jpeg-decoder = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }

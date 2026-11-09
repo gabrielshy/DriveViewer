@@ -3,7 +3,8 @@
 use std::io::Cursor;
 
 use image::codecs::jpeg::JpegEncoder;
-use image::{DynamicImage, ImageDecoder, ImageReader};
+use image::metadata::Orientation;
+use image::{DynamicImage, ImageBuffer, ImageDecoder, ImageReader};
 
 use crate::PreviewError;
 
@@ -37,6 +38,70 @@ fn decode_upright(bytes: &[u8]) -> Result<DynamicImage, PreviewError> {
     Ok(img)
 }
 
+/// Decode at the smallest DCT scale (1, 1/2, 1/4, 1/8) that keeps the longer side at or above
+/// `long_edge`, then turn upright. Far less work and memory than a full-size decode.
+pub(crate) fn decode_scaled(bytes: &[u8], long_edge: u32) -> Result<DynamicImage, PreviewError> {
+    let bad = |e: jpeg_decoder::Error| PreviewError::BadJpeg(e.to_string());
+    let mut decoder = jpeg_decoder::Decoder::new(Cursor::new(bytes));
+    decoder.read_info().map_err(bad)?;
+    let info = decoder
+        .info()
+        .ok_or(PreviewError::BadJpeg("no frame info".into()))?;
+    let (w, h) = (u32::from(info.width), u32::from(info.height));
+    if w == 0 || h == 0 {
+        return Err(PreviewError::BadJpeg("empty image".into()));
+    }
+    let target = long_edge.min(u32::from(u16::MAX));
+    let (tw, th) = if w >= h {
+        (target, (target * h).div_ceil(w).max(1))
+    } else {
+        ((target * w).div_ceil(h).max(1), target)
+    };
+    decoder.scale(tw as u16, th as u16).map_err(bad)?;
+    let pixels = decoder.decode().map_err(bad)?;
+    let out = decoder
+        .info()
+        .ok_or(PreviewError::BadJpeg("no frame info".into()))?;
+    let (ow, oh) = (u32::from(out.width), u32::from(out.height));
+    let mismatch = || PreviewError::BadJpeg("unexpected pixel buffer size".into());
+    let mut img = match out.pixel_format {
+        jpeg_decoder::PixelFormat::RGB24 => {
+            DynamicImage::ImageRgb8(ImageBuffer::from_raw(ow, oh, pixels).ok_or_else(mismatch)?)
+        }
+        jpeg_decoder::PixelFormat::L8 => {
+            DynamicImage::ImageLuma8(ImageBuffer::from_raw(ow, oh, pixels).ok_or_else(mismatch)?)
+        }
+        jpeg_decoder::PixelFormat::CMYK32 => {
+            let rgb: Vec<u8> = pixels
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .flat_map(|p| {
+                    let k = u32::from(p[3]);
+                    [0, 1, 2].map(|i| (u32::from(p[i]) * k / 255) as u8)
+                })
+                .collect();
+            DynamicImage::ImageRgb8(ImageBuffer::from_raw(ow, oh, rgb).ok_or_else(mismatch)?)
+        }
+        jpeg_decoder::PixelFormat::L16 => {
+            return Err(PreviewError::Unsupported("16-bit JPEG"));
+        }
+    };
+    let orientation = decoder
+        .exif_data()
+        .and_then(crate::exif::orientation)
+        .and_then(Orientation::from_exif);
+    if let Some(o) = orientation {
+        img.apply_orientation(o);
+    }
+    Ok(img)
+}
+
+/// Fast path first; anything `jpeg-decoder` rejects goes through the general decoder.
+fn decode_for_thumb(bytes: &[u8], long_edge: u32) -> Result<DynamicImage, PreviewError> {
+    decode_scaled(bytes, long_edge).or_else(|_| decode_upright(bytes))
+}
+
 fn shrink(img: &DynamicImage, long_edge: u32) -> DynamicImage {
     if img.width().max(img.height()) <= long_edge {
         return img.clone();
@@ -47,7 +112,7 @@ fn shrink(img: &DynamicImage, long_edge: u32) -> DynamicImage {
 
 /// Decode, turn upright, shrink to `long_edge` on the longer side, re-encode as JPEG.
 pub fn make(bytes: &[u8], long_edge: u32) -> Result<Thumb, PreviewError> {
-    let img = decode_upright(bytes)?;
+    let img = decode_for_thumb(bytes, long_edge)?;
     let small = shrink(&img, long_edge);
     let mut out = Cursor::new(Vec::with_capacity(64 * 1024));
     small
@@ -63,7 +128,7 @@ pub fn make(bytes: &[u8], long_edge: u32) -> Result<Thumb, PreviewError> {
 
 /// Decode a (thumbnail) JPEG to straight-alpha RGBA shrunk to `long_edge`, for the GPU.
 pub fn tile_rgba(jpeg: &[u8], long_edge: u32) -> Result<(u32, u32, Vec<u8>), PreviewError> {
-    let img = decode_upright(jpeg)?;
+    let img = decode_for_thumb(jpeg, long_edge)?;
     let small = shrink(&img, long_edge).to_rgba8();
     let (w, h) = small.dimensions();
     Ok((w, h, small.into_raw()))
@@ -132,5 +197,30 @@ mod tests {
         assert!(left[0] > 150 && left[2] < 90, "left is red: {left:?}");
         assert!(right[2] > 150 && right[0] < 90, "right is blue: {right:?}");
         assert_eq!(left[3], 255);
+    }
+
+    #[test]
+    fn decode_scaled_picks_a_reduced_scale_above_the_long_edge() {
+        let img = decode_scaled(&photo(4000, 3000), 512).unwrap();
+        let long = img.width().max(img.height());
+        assert!((512..=1000).contains(&long), "long side {long}");
+        let rgb = img.to_rgb8();
+        let (w, h) = rgb.dimensions();
+        let l = rgb.get_pixel(w / 8, h / 2);
+        let r = rgb.get_pixel(w - w / 8, h / 2);
+        assert!(l[0] > 150 && l[2] < 90, "left red: {l:?}");
+        assert!(r[2] > 150 && r[0] < 90, "right blue: {r:?}");
+    }
+
+    #[test]
+    fn make_from_a_large_jpeg_is_exactly_512_by_384() {
+        let t = make(&photo(4000, 3000), 512).unwrap();
+        assert_eq!((t.width, t.height), (512, 384));
+        assert_eq!(&t.jpeg[..2], &[0xFF, 0xD8]);
+    }
+
+    #[test]
+    fn decode_scaled_rejects_garbage() {
+        assert!(decode_scaled(b"nope", 512).is_err());
     }
 }
