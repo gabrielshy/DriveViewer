@@ -109,3 +109,15 @@ fn a_drive_with_no_project_folders_says_so() {
     rt.frame(0.0);
     assert!(text_present(&rt, "No project folders on E:"));
 }
+
+#[test]
+fn cards_have_six_tile_slots_keyed_per_project() {
+    let rt = runtime();
+    for i in 0..6 {
+        assert!(
+            rt.find(&format!("tile-F00DCAFE-2026.10.24 Dance Night-{i}"))
+                .is_some(),
+            "tile {i}"
+        );
+    }
+}
