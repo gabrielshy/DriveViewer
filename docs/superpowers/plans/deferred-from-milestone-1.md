@@ -19,3 +19,12 @@ Carry these into the plan for the milestone named. None blocks Milestone 1.
 
 ## Process
 - Consider gating `dv-drives` and `dv-app` tests behind a feature for CI machines without a system drive or GPU.
+
+## Milestone 2 priority requirement (from Francis, 2026-11-09)
+Previews must appear very fast. "The whole point is being able to see what is in each folder."
+Design consequences for the M2 plan:
+- Two-tier queue. Tier 1: the six contact-sheet picks for every project folder on the drive (about 250 files for 42 folders), in shelf order, visible folders first. Tier 2: everything else, newest folder first. Tier 1 must finish before Tier 2 starts.
+- Read only the embedded preview: parse the ARW TIFF header, seek to the JPEG preview (a few hundred KB), never read the full 50 MB RAW. For JPGs, read the EXIF thumbnail or decode at 1/8 scale with DCT scaling.
+- Parallel extraction with a small pool (4 to 8 threads) so USB latency overlaps; measure and tune on the real drive.
+- Cache on the laptop keyed by drive serial, relative path, size and mtime, so a known drive shows every preview on the first frame with zero drive reads.
+- Target to measure in M2 acceptance: on a cold first plug-in of the 4 TB drive, every shelf's six picks visible within 5 seconds; on a later plug-in, within the first frame.
