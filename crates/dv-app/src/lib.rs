@@ -17,7 +17,7 @@ pub use state::{
 };
 pub use view::view;
 
-use rune::AppSpec;
+use rune::{AppSpec, Key, KeyEvent, Tx};
 
 pub fn spec() -> AppSpec<State> {
     AppSpec::<State> {
@@ -26,7 +26,34 @@ pub fn spec() -> AppSpec<State> {
         min_size: Some((960.0, 600.0)),
         setup: Some(setup),
         poll: Some(poll),
-        scenes: &[("fixture", fixture)],
+        on_key: Some(on_key),
+        scenes: &[("fixture", fixture), ("fixture-project", fixture_project)],
         ..AppSpec::new("DriveViewer", (1440.0, 900.0), State::default, view)
     }
+}
+
+/// Escape leaves a project or the Starred screen for the Library.
+pub fn on_key(s: &mut State, ev: &KeyEvent, _tx: &mut Tx) -> bool {
+    if ev.key == Key::Escape && s.view != View::Library {
+        close_project(s);
+        true
+    } else {
+        false
+    }
+}
+
+/// The fixture with Dance Night open and one file starred, so the starred strip shows.
+/// `--scene fixture-project` draws it.
+pub fn fixture_project(s: &mut State) {
+    fixture(s);
+    state::toggle_star(
+        s,
+        0xF00D_CAFE,
+        std::path::Path::new("Client Work\\2026.10.24 Dance Night\\RAW\\DSC02.ARW"),
+    );
+    open_project(
+        s,
+        0xF00D_CAFE,
+        std::path::Path::new("F:\\Client Work\\2026.10.24 Dance Night"),
+    );
 }

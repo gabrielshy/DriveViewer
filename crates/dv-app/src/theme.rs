@@ -63,6 +63,11 @@ pub fn palette() -> &'static Palette {
     })
 }
 
+/// The five gray steps of a proportional bar (the Project rail's "Inside" bar), darkest last.
+pub fn bar_grays() -> [Color; 5] {
+    ["#6A6763", "#5B5955", "#4E4C49", "#434240", "#3A3938"].map(c)
+}
+
 pub const RADIUS_CONTROL: f32 = 3.0;
 pub const RADIUS_CARD: f32 = 6.0;
 

@@ -893,6 +893,10 @@ fn proj(bucket: &str, name: &str, date: Option<(i32, u32, u32)>, stats: Stats) -
         for (i, f) in p.files.iter_mut().enumerate() {
             f.rel_path = PathBuf::from(format!("{bucket}\\{name}\\RAW\\DSC0{}.ARW", i + 1));
             f.kind = FileKind::Raw;
+            // Shot a minute apart from 18:00 UTC on Oct 24, 2026, so the Project screen's
+            // "Shot" line matches the folder's date.
+            f.modified = std::time::UNIX_EPOCH
+                + std::time::Duration::from_secs(1_792_864_800 + 60 * i as u64);
         }
     }
     p
