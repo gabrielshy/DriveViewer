@@ -4,7 +4,7 @@
 use std::path::{Path, PathBuf};
 
 use dv_scan::{FileEntry, FileKind, Project};
-use rune::{Color, El, ScrollSpec, SurfaceFit, col, el, row, text};
+use rune::{El, ScrollSpec, SurfaceFit, col, el, row, text};
 
 use crate::format;
 use crate::project::{ProjectModel, shot_label};
@@ -13,21 +13,26 @@ use crate::theme::{self, RADIUS_CONTROL, palette};
 
 use super::card::display_name;
 
-/// Tiles per grid row. Fixed for this milestone; columns computed from the content width
-/// come later.
-pub const TILES_PER_ROW: usize = 5;
+/// Tiles per grid row before the content column has been measured (the first frame).
+pub const DEFAULT_COLUMNS: usize = 5;
 /// Width of a starred-strip tile.
 const STRIP_TILE: f32 = 132.0;
 /// Width of the details rail.
 pub const INFO_WIDTH: f32 = 280.0;
 const GAP: f32 = 12.0;
-/// The star button's translucent dark fill.
-const STAR_FILL: Color = Color {
-    r: 0.086,
-    g: 0.086,
-    b: 0.086,
-    a: 0.72,
-};
+
+/// Tiles per row for a grid area `width` wide: one column per 160 pt after the 32 pt page
+/// padding on each side, kept between 2 and 8, so a tile stays about 150 pt or wider.
+pub fn columns_for_width(width: f32) -> usize {
+    ((width - 64.0) / 160.0).floor().clamp(2.0, 8.0) as usize
+}
+
+/// Tiles per row for a grid area `inset` narrower than the content column, from the
+/// content column's width measured last frame; `DEFAULT_COLUMNS` until it has one.
+pub fn columns(inset: f32) -> usize {
+    rune::memo::layout_size("content")
+        .map_or(DEFAULT_COLUMNS, |[w, _]| columns_for_width(w - inset))
+}
 
 /// The key-safe form of a relative path: the path itself, or the first 16 hex digits of its
 /// blake3 hash when it is longer than 120 characters.
@@ -91,7 +96,7 @@ pub fn tile(
         .w(26.0)
         .h(26.0)
         .radius(RADIUS_CONTROL)
-        .fill(STAR_FILL)
+        .fill(p.overlay)
         .center()
         // Pinned to the box's top-right corner, so it follows the tile's grown width.
         .pin(None, Some(6.0), Some(6.0), None)
@@ -110,6 +115,7 @@ pub fn tile(
     };
 
     let full: PathBuf = root.join(&f.rel_path);
+    let online = connected(s, serial);
     let base = col()
         .w_full()
         .h(96.0)
@@ -121,15 +127,20 @@ pub fn tile(
             .pixels_fit(img.pixels(), SurfaceFit::Fill),
         Some(ThumbState::Pending) => base.fill(p.tile_b),
         _ => base.fill(p.tile_a),
-    }
+    };
     // `Tx::open_url` only opens http, https and mailto links, so the file opens through
-    // `explorer`, which hands it to its default app, on a thread of its own.
-    .on_double_press(move |_s: &mut State| {
-        let full = full.clone();
-        std::thread::spawn(move || {
-            let _ = std::process::Command::new("explorer").arg(&full).spawn();
-        });
-    })
+    // `explorer`, which hands it to its default app, on a thread of its own. A disconnected
+    // drive has no file to open, so its tiles skip the spawn.
+    let image = if online {
+        image.on_double_press(move |_s: &mut State| {
+            let full = full.clone();
+            std::thread::spawn(move || {
+                let _ = std::process::Command::new("explorer").arg(&full).spawn();
+            });
+        })
+    } else {
+        image
+    }
     .child(star);
 
     let name = f
@@ -167,18 +178,18 @@ pub fn tile(
     }
 }
 
-/// Rows of `TILES_PER_ROW` growing tiles, the last row padded with spacers.
-pub fn grid(tiles: Vec<El>) -> El {
+/// Rows of `cols` growing tiles, the last row padded with spacers.
+pub fn grid(tiles: Vec<El>, cols: usize) -> El {
     let mut g = col().w_full().gap(GAP + 6.0);
     let mut it = tiles.into_iter().peekable();
     while it.peek().is_some() {
         let mut r = row().w_full().gap(GAP);
         let mut n = 0;
-        for t in it.by_ref().take(TILES_PER_ROW) {
+        for t in it.by_ref().take(cols) {
             r = r.child(t);
             n += 1;
         }
-        for _ in n..TILES_PER_ROW {
+        for _ in n..cols {
             r = r.child(el().grow(1.0).min_w(0.0));
         }
         g = g.child(r);
@@ -282,6 +293,8 @@ pub fn project(s: &State) -> El {
         .child(row().gap(8.0).pt(6.0).child(open).child(copy));
 
     let mut page = col().w_full().padding(32.0).gap(32.0).child(head);
+    // The grids sit beside the details rail, so they get the content width less the rail.
+    let cols = columns(INFO_WIDTH);
 
     // Starred strip: every starred file of the project, shown or not.
     let starred: Vec<&FileEntry> = m
@@ -292,7 +305,7 @@ pub fn project(s: &State) -> El {
         .collect();
     if !starred.is_empty() {
         let mut strip_rows = col().gap(GAP + 6.0);
-        for chunk in starred.chunks(7) {
+        for chunk in starred.chunks(cols) {
             let mut r = row().gap(GAP);
             for f in chunk {
                 r = r.child(tile(s, "strip-", serial, &root, f, None, Some(STRIP_TILE)));
@@ -342,7 +355,7 @@ pub fn project(s: &State) -> El {
                         .color(p.muted),
                     ),
             )
-            .child(grid(tiles));
+            .child(grid(tiles, cols));
         if g.shown < g.files.len() {
             let left = g.files.len() - g.shown;
             section = section.child(
@@ -515,5 +528,13 @@ mod tests {
         assert_eq!(id.len(), 16);
         assert!(id.chars().all(|c| c.is_ascii_hexdigit()));
         assert_ne!(id, path_id(&PathBuf::from("y".repeat(121))));
+    }
+
+    #[test]
+    fn columns_follow_the_width() {
+        assert_eq!(columns_for_width(376.0), 2);
+        assert_eq!(columns_for_width(1100.0), 6);
+        assert_eq!(columns_for_width(5000.0), 8);
+        assert_eq!(columns_for_width(0.0), 2);
     }
 }

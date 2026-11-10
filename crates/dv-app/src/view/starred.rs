@@ -9,8 +9,10 @@ use crate::state::{ScanStatus, State};
 use crate::theme::{self, palette};
 
 use super::card::display_name;
-use super::project::{grid, tile};
+use super::project::{columns, grid, tile};
 
+/// Lists stars in drive-tree order (bucket, project, file), not in the order they were
+/// starred: the state keeps no star timestamps. Star-time order is deferred.
 pub fn starred(s: &State) -> El {
     let p = palette();
     let mut tiles = Vec::new();
@@ -61,7 +63,7 @@ pub fn starred(s: &State) -> El {
             .color(p.text2)
             .wrap()
     } else {
-        grid(tiles)
+        grid(tiles, columns(0.0))
     };
     col()
         .key("starred-view")

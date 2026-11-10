@@ -76,7 +76,7 @@ fn back_returns_to_library() {
 }
 
 #[test]
-fn star_button_toggles_state() {
+fn star_button_toggles_and_persists_in_state() {
     let mut rt = opened();
     let rel = first_file();
     let key = format!("star-F00DCAFE-{}", rel.display());
