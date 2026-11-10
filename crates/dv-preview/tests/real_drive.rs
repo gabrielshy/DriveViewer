@@ -169,10 +169,12 @@ fn real_arw_and_jpg_carry_camera_info() {
     assert_eq!(c.model.as_deref(), Some("ILCE-7M4"));
     // This frame was shot on the Sigma 24-70; the 70-200 is on another frame of the shoot.
     assert_eq!(c.lens.as_deref(), Some("24-70mm F2.8 DG DN II | Art 024"));
-    let tele = Path::new(r"F:\Client Work6.10.24 Dance Night\RAW\FR402121.ARW");
+    let tele = Path::new("F:\\Client Work\\2026.10.24 Dance Night\\RAW\\FR402121.ARW");
     if tele.is_file() {
         let t = camera_info(tele, Kind::Raw).unwrap();
         assert_eq!(t.lens.as_deref(), Some("FE 70-200mm F2.8 GM OSS II"));
+    } else {
+        eprintln!("skipping: {} not present", tele.display());
     }
     let j = camera_info(jpg, Kind::Photo).unwrap();
     eprintln!("{j:?}");
