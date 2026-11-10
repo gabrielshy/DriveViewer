@@ -324,6 +324,7 @@ pub fn apply_gen(s: &mut State, serial: u32, generation: u32, msg: ScanMsg) -> b
     }
     if plan {
         plan_previews(s, serial);
+        refresh_project_tiles(s, serial);
     }
     true
 }
@@ -581,6 +582,7 @@ pub fn open_project(s: &mut State, serial: u32, path: &Path) -> bool {
         .iter()
         .flat_map(|g| g.files[..g.shown].iter().cloned())
         .collect();
+    // Starred files are requested even when they fall beyond the shown slices.
     if let Some(set) = s.stars.get(&serial) {
         wanted.extend(
             project
@@ -646,6 +648,13 @@ pub fn show_more_in(s: &mut State, group_index: usize) -> bool {
 /// Opens the Starred screen and asks for every starred file's tile on connected drives.
 pub fn open_starred(s: &mut State) {
     s.view = View::Starred;
+    for (serial, root, files) in starred_on_connected(s) {
+        request_tiles(s, serial, &root, &files);
+    }
+}
+
+/// Every connected drive's starred files, with the drive's serial and root.
+fn starred_on_connected(s: &State) -> Vec<(u32, PathBuf, Vec<FileEntry>)> {
     let mut wanted: Vec<(u32, PathBuf, Vec<FileEntry>)> = Vec::new();
     for d in &s.drives {
         if d.status == ScanStatus::Disconnected {
@@ -667,7 +676,22 @@ pub fn open_starred(s: &mut State) {
             .collect();
         wanted.push((d.drive.serial, tree.root.clone(), files));
     }
-    for (serial, root, files) in wanted {
+    wanted
+}
+
+/// The files the open project's groups show (`files[..shown]` of each group).
+fn shown_files(p: &ProjectModel) -> impl Iterator<Item = &FileEntry> {
+    p.groups.iter().flat_map(|g| g.files[..g.shown].iter())
+}
+
+/// Asks again for the open project's shown tiles when it is on `serial`, after a rescan's
+/// `Done` (a re-arrival cleared the drive's tiles).
+fn refresh_project_tiles(s: &mut State, serial: u32) {
+    let Some(p) = s.project.as_ref().filter(|p| p.serial == serial) else {
+        return;
+    };
+    let files: Vec<FileEntry> = shown_files(p).cloned().collect();
+    if let Some(root) = drive_root(s, serial) {
         request_tiles(s, serial, &root, &files);
     }
 }
@@ -729,27 +753,48 @@ fn request_tiles(s: &mut State, serial: u32, root: &Path, files: &[FileEntry]) {
     }
 }
 
-/// Drops the oldest demand keys beyond `DEMAND_CAP` from `thumbs`. A key that has since become
-/// one of its project's picks leaves the queue but keeps its tile: the picks own it now.
+/// Keys whose tiles are on screen or may be any moment, so `evict_demand` must keep them: every
+/// project's current picks, the open project's shown slices and, on the Starred screen, the
+/// starred files of connected drives.
+fn protected_keys(s: &State) -> HashSet<(u32, PathBuf)> {
+    let mut keep: HashSet<(u32, PathBuf)> = s
+        .picks
+        .iter()
+        .flat_map(|((serial, _), v)| v.iter().map(move |p| (*serial, p.clone())))
+        .collect();
+    if let Some(p) = s.project.as_ref() {
+        keep.extend(shown_files(p).map(|f| (p.serial, f.rel_path.clone())));
+    }
+    if s.view == View::Starred {
+        for (serial, _, files) in starred_on_connected(s) {
+            keep.extend(files.into_iter().map(|f| (serial, f.rel_path)));
+        }
+    }
+    keep
+}
+
+/// Drops the oldest demand keys beyond `DEMAND_CAP` from `thumbs`. A protected key (see
+/// `protected_keys`) is never dropped: it moves to the back of the queue and stays tracked, so
+/// it can be evicted once it is off screen. When everything is protected `thumbs` may exceed
+/// the cap; the loop gives up after one full pass over the queue.
 fn evict_demand(s: &mut State) {
     if s.demand_order.len() <= DEMAND_CAP {
         return;
     }
-    let picks: HashSet<(u32, &PathBuf)> = s
-        .picks
-        .iter()
-        .flat_map(|((serial, _), v)| v.iter().map(move |p| (*serial, p)))
-        .collect();
+    let keep = protected_keys(s);
     let mut evict = Vec::new();
-    while s.demand_order.len() > DEMAND_CAP {
+    let mut budget = s.demand_order.len();
+    while s.demand_order.len() > DEMAND_CAP && budget > 0 {
+        budget -= 1;
         let Some(key) = s.demand_order.pop_front() else {
             break;
         };
-        if !picks.contains(&(key.0, &key.1)) {
+        if keep.contains(&key) {
+            s.demand_order.push_back(key);
+        } else {
             evict.push(key);
         }
     }
-    drop(picks);
     for key in evict {
         s.thumbs.remove(&key);
     }
@@ -1693,14 +1738,35 @@ mod tests {
         let mut s = State::default();
         fixture(&mut s);
         let serial = s.drives[0].drive.serial;
-        let (key, files) = first_project(&s);
-        s.stars
-            .entry(serial)
-            .or_default()
-            .insert(path_key(&files[2]));
-        assert!(open_project(&mut s, serial, &key.1));
-        assert!(s.thumbs.contains_key(&(serial, files[2].clone())));
-        assert_eq!(s.demand_order.len(), 6, "a starred file is requested once");
+        let path = set_dance_night_files(&mut s, (0..70).map(|i| format!("{i:03}.jpg")));
+        // Files sort by time, so the 65th file is index 64, past the 60 shown.
+        let starred = PathBuf::from("Client Work\\2026.10.24 Dance Night\\064.jpg");
+        let shown_dup = PathBuf::from("Client Work\\2026.10.24 Dance Night\\002.jpg");
+        let set = s.stars.entry(serial).or_default();
+        set.insert(path_key(&starred));
+        set.insert(path_key(&shown_dup));
+        assert!(open_project(&mut s, serial, &path));
+        let p = s.project.as_ref().unwrap();
+        assert_eq!(p.groups[0].shown, 60);
+        assert!(
+            !p.groups[0].files[..60]
+                .iter()
+                .any(|f| f.rel_path == starred)
+        );
+        assert!(matches!(
+            s.thumbs.get(&(serial, starred.clone())),
+            Some(ThumbState::Pending)
+        ));
+        assert!(
+            !s.thumbs
+                .contains_key(&(serial, p.groups[0].files[65].rel_path.clone())),
+            "an unstarred file past the slice is not asked for"
+        );
+        assert_eq!(
+            s.demand_order.len(),
+            61,
+            "a shown starred file is requested once"
+        );
     }
 
     #[test]
@@ -1753,10 +1819,136 @@ mod tests {
         let more: Vec<FileEntry> = (3..DEMAND_CAP + 2).map(file).collect();
         request_tiles(&mut s, serial, &root, &more);
         assert_eq!(s.demand_order.len(), DEMAND_CAP);
-        assert!(s.thumbs.contains_key(&(serial, first[0].rel_path.clone())));
+        let k0 = (serial, first[0].rel_path.clone());
+        assert!(s.thumbs.contains_key(&k0));
         assert!(!s.thumbs.contains_key(&(serial, first[1].rel_path.clone())));
-        assert!(s.thumbs.contains_key(&(serial, first[2].rel_path.clone())));
-        assert_eq!(s.thumbs.len(), DEMAND_CAP + 1);
+        assert!(!s.thumbs.contains_key(&(serial, first[2].rel_path.clone())));
+        assert_eq!(s.thumbs.len(), DEMAND_CAP);
+        // The pick moved to the back of the queue and stays tracked.
+        assert_eq!(s.demand_order.back(), Some(&k0));
+    }
+
+    /// Replaces the files of the fixture's Dance Night project and returns its path.
+    fn set_dance_night_files(s: &mut State, rels: impl Iterator<Item = String>) -> PathBuf {
+        let path = dance_night(s);
+        let project = &mut s.drives[0].tree.as_mut().unwrap().buckets[0].projects[1];
+        project.files = rels
+            .enumerate()
+            .map(|(i, rel)| FileEntry {
+                rel_path: PathBuf::from(format!("Client Work\\2026.10.24 Dance Night\\{rel}")),
+                size: 1,
+                modified: std::time::UNIX_EPOCH + Duration::from_secs(i as u64),
+                kind: FileKind::Photo,
+            })
+            .collect();
+        path
+    }
+
+    fn assert_shown_tiles_present(s: &State) {
+        let p = s.project.as_ref().unwrap();
+        let mut n = 0;
+        for f in shown_files(p) {
+            assert!(
+                s.thumbs.contains_key(&(p.serial, f.rel_path.clone())),
+                "{} was evicted",
+                f.rel_path.display()
+            );
+            n += 1;
+        }
+        assert!(n > 0);
+    }
+
+    #[test]
+    fn open_project_with_eleven_groups_keeps_all_shown_tiles() {
+        let mut s = State::default();
+        fixture(&mut s);
+        let serial = s.drives[0].drive.serial;
+        let rels = (0..11).flat_map(|g| (0..60).map(move |i| format!("G{g:02}\\{i:03}.jpg")));
+        let path = set_dance_night_files(&mut s, rels);
+        assert!(open_project(&mut s, serial, &path));
+        let p = s.project.as_ref().unwrap();
+        assert_eq!(p.groups.len(), 11);
+        assert!(p.groups.iter().all(|g| g.shown == 60));
+        assert_shown_tiles_present(&s);
+        assert_eq!(s.thumbs.len(), 660, "every shown tile is kept past the cap");
+        assert_eq!(s.demand_order.len(), 660, "and stays tracked");
+    }
+
+    #[test]
+    fn show_more_five_times_keeps_the_first_tiles() {
+        let mut s = State::default();
+        fixture(&mut s);
+        let serial = s.drives[0].drive.serial;
+        let path = set_dance_night_files(&mut s, (0..1000).map(|i| format!("{i:04}.jpg")));
+        assert!(open_project(&mut s, serial, &path));
+        let first: Vec<PathBuf> = s.project.as_ref().unwrap().groups[0].files[..60]
+            .iter()
+            .map(|f| f.rel_path.clone())
+            .collect();
+        for _ in 0..5 {
+            assert!(show_more_in(&mut s, 0));
+        }
+        assert_eq!(s.project.as_ref().unwrap().groups[0].shown, 660);
+        assert_shown_tiles_present(&s);
+        for rel in &first {
+            assert!(s.thumbs.contains_key(&(serial, rel.clone())));
+        }
+        // Closing frees the protection: the next request evicts the oldest off-screen tiles.
+        close_project(&mut s);
+        let extra = FileEntry {
+            rel_path: PathBuf::from("X\\extra.jpg"),
+            size: 1,
+            modified: std::time::UNIX_EPOCH,
+            kind: FileKind::Photo,
+        };
+        request_tiles(&mut s, serial, Path::new("F:\\"), &[extra]);
+        assert_eq!(s.thumbs.len(), DEMAND_CAP);
+        assert!(!s.thumbs.contains_key(&(serial, first[0].clone())));
+    }
+
+    #[test]
+    fn rescan_after_re_arrival_requests_the_open_projects_tiles_again() {
+        let mut s = State::default();
+        fixture(&mut s);
+        let d = s.drives[0].drive.clone();
+        let path = set_dance_night_files(&mut s, (0..80).map(|i| format!("{i:03}.jpg")));
+        assert!(open_project(&mut s, d.serial, &path));
+        let tree = s.drives[0].tree.clone().unwrap();
+        apply_drive(&mut s, DriveEvent::Removed(d.serial));
+        assert!(apply_drive(&mut s, DriveEvent::Arrived(d.clone())));
+        assert!(!s.thumbs.keys().any(|(ser, _)| *ser == d.serial));
+        assert!(apply(&mut s, d.serial, ScanMsg::Done(tree)));
+        assert_shown_tiles_present(&s);
+        let p = s.project.as_ref().unwrap();
+        let beyond = (d.serial, p.groups[0].files[70].rel_path.clone());
+        assert!(
+            !s.thumbs.contains_key(&beyond),
+            "only the shown slice is asked for"
+        );
+    }
+
+    #[test]
+    fn eviction_keeps_starred_tiles_on_the_starred_screen() {
+        let mut s = State::default();
+        fixture(&mut s);
+        let serial = s.drives[0].drive.serial;
+        let (_, files) = first_project(&s);
+        s.stars
+            .entry(serial)
+            .or_default()
+            .insert(path_key(&files[1]));
+        open_starred(&mut s);
+        let more: Vec<FileEntry> = (0..DEMAND_CAP + 5)
+            .map(|i| FileEntry {
+                rel_path: PathBuf::from(format!("X\\{i:04}.jpg")),
+                size: 1,
+                modified: std::time::UNIX_EPOCH,
+                kind: FileKind::Photo,
+            })
+            .collect();
+        request_tiles(&mut s, serial, Path::new("F:\\"), &more);
+        assert!(s.thumbs.contains_key(&(serial, files[1].clone())));
+        assert_eq!(s.thumbs.len(), DEMAND_CAP);
     }
 
     #[test]

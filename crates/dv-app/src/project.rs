@@ -4,6 +4,7 @@
 use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
+use std::sync::OnceLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use dv_scan::{FileEntry, FileKind, Project};
@@ -129,7 +130,9 @@ pub fn show_more(group: &mut Group) {
     group.shown = (group.shown + PAGE).min(group.files.len());
 }
 
-/// Earliest and latest modification time over photos, raws and videos.
+/// Earliest and latest modification time over photos, raws and videos. The mtime is when the
+/// file was last written (often the card copy), not when it was shot; EXIF capture times
+/// replace it later.
 pub fn shot_range(files: &[FileEntry]) -> Option<(SystemTime, SystemTime)> {
     let mut times = files
         .iter()
@@ -143,13 +146,55 @@ const MONTHS: [&str; 12] = [
     "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
 ];
 
-/// `(year, month 1..=12, day 1..=31)` of a time, in UTC.
-fn civil(t: SystemTime) -> (i64, u32, u32) {
+/// The machine's current offset from UTC in seconds (east positive), read once and cached.
+/// On Windows it comes from `GetTimeZoneInformation`, with the daylight or standard bias the
+/// zone is in right now; elsewhere, and when the call fails, it is 0 (UTC). One offset serves
+/// every date, so a shoot from the other side of a DST change can be an hour off; the label
+/// only shows days, so that only matters within an hour of midnight.
+pub fn local_offset_seconds() -> i64 {
+    static OFFSET: OnceLock<i64> = OnceLock::new();
+    *OFFSET.get_or_init(read_local_offset)
+}
+
+#[cfg(windows)]
+fn read_local_offset() -> i64 {
+    use windows_sys::Win32::System::Time::{
+        GetTimeZoneInformation, TIME_ZONE_ID_INVALID, TIME_ZONE_INFORMATION,
+    };
+    // `TIME_ZONE_ID_STANDARD` and `TIME_ZONE_ID_DAYLIGHT` live in another windows-sys module.
+    const STANDARD: u32 = 1;
+    const DAYLIGHT: u32 = 2;
+    let mut tz = TIME_ZONE_INFORMATION::default();
+    // SAFETY: `tz` is a valid, writable TIME_ZONE_INFORMATION for the call's duration.
+    let id = unsafe { GetTimeZoneInformation(&mut tz) };
+    let bias = match id {
+        TIME_ZONE_ID_INVALID => return 0,
+        STANDARD => tz.Bias + tz.StandardBias,
+        DAYLIGHT => tz.Bias + tz.DaylightBias,
+        // TIME_ZONE_ID_UNKNOWN: the zone has no daylight saving; `Bias` is the whole story.
+        _ => tz.Bias,
+    };
+    // Bias is minutes to add to local time to get UTC, so the offset is its negation.
+    -i64::from(bias) * 60
+}
+
+#[cfg(not(windows))]
+fn read_local_offset() -> i64 {
+    0
+}
+
+/// `(year, month 1..=12, day 1..=31)` of a time, shifted by `offset` seconds east of UTC.
+fn civil(t: SystemTime, offset: i64) -> (i64, u32, u32) {
     let secs = match t.duration_since(UNIX_EPOCH) {
         Ok(d) => d.as_secs() as i64,
         Err(e) => -(e.duration().as_secs() as i64),
     };
-    civil_from_days(secs.div_euclid(86_400))
+    civil_with_offset(secs, offset)
+}
+
+/// `(year, month, day)` of `secs` since the Unix epoch, shifted by `offset` seconds.
+fn civil_with_offset(secs: i64, offset: i64) -> (i64, u32, u32) {
+    civil_from_days((secs + offset).div_euclid(86_400))
 }
 
 /// Days since 1970-01-01 to a proleptic Gregorian date (Howard Hinnant's algorithm).
@@ -167,10 +212,18 @@ fn civil_from_days(z: i64) -> (i64, u32, u32) {
 }
 
 /// `Shot Oct 24, 2026`, `Shot Oct 24 to 25, 2026`, `Shot Oct 24 to Nov 2, 2026` or
-/// `Shot Dec 30, 2025 to Jan 2, 2026`.
+/// `Shot Dec 30, 2025 to Jan 2, 2026`, in the machine's local time zone.
+///
+/// The range comes from `shot_range`, so these are file write times, not capture times: a
+/// card copied a day later dates the shoot to the copy. Exact capture times come from EXIF in
+/// a later milestone.
 pub fn shot_label(range: (SystemTime, SystemTime)) -> String {
-    let (y1, m1, d1) = civil(range.0);
-    let (y2, m2, d2) = civil(range.1);
+    shot_label_with_offset(range, local_offset_seconds())
+}
+
+fn shot_label_with_offset(range: (SystemTime, SystemTime), offset: i64) -> String {
+    let (y1, m1, d1) = civil(range.0, offset);
+    let (y2, m2, d2) = civil(range.1, offset);
     let mon = |m: u32| MONTHS[(m - 1) as usize];
     if (y1, m1, d1) == (y2, m2, d2) {
         format!("Shot {} {d1}, {y1}", mon(m1))
@@ -293,27 +346,55 @@ mod tests {
 
     #[test]
     fn civil_round_trips() {
-        assert_eq!(civil(UNIX_EPOCH), (1970, 1, 1));
-        assert_eq!(civil(day(2026, 10, 24)), (2026, 10, 24));
-        assert_eq!(civil(day(2024, 2, 29)), (2024, 2, 29));
-        assert_eq!(civil(day(2000, 3, 1)), (2000, 3, 1));
+        assert_eq!(civil(UNIX_EPOCH, 0), (1970, 1, 1));
+        assert_eq!(civil(day(2026, 10, 24), 0), (2026, 10, 24));
+        assert_eq!(civil(day(2024, 2, 29), 0), (2024, 2, 29));
+        assert_eq!(civil(day(2000, 3, 1), 0), (2000, 3, 1));
     }
 
     #[test]
     fn shot_labels() {
         let a = day(2026, 10, 24);
-        assert_eq!(shot_label((a, a)), "Shot Oct 24, 2026");
+        assert_eq!(shot_label_with_offset((a, a), 0), "Shot Oct 24, 2026");
         assert_eq!(
-            shot_label((a, day(2026, 10, 25))),
+            shot_label_with_offset((a, day(2026, 10, 25)), 0),
             "Shot Oct 24 to 25, 2026"
         );
         assert_eq!(
-            shot_label((a, day(2026, 11, 2))),
+            shot_label_with_offset((a, day(2026, 11, 2)), 0),
             "Shot Oct 24 to Nov 2, 2026"
         );
         assert_eq!(
-            shot_label((day(2025, 12, 30), day(2026, 1, 2))),
+            shot_label_with_offset((day(2025, 12, 30), day(2026, 1, 2)), 0),
             "Shot Dec 30, 2025 to Jan 2, 2026"
         );
+    }
+
+    /// Fixed instants with known dates, independent of the algorithm and its test inverse.
+    #[test]
+    fn known_unix_times_map_to_known_dates() {
+        // 2024-02-29 12:00:00 UTC.
+        assert_eq!(civil_with_offset(1_709_208_000, 0), (2024, 2, 29));
+        // 2000-02-29 00:00:00 UTC.
+        assert_eq!(civil_with_offset(951_782_400, 0), (2000, 2, 29));
+        assert_eq!(civil_with_offset(951_782_399, 0), (2000, 2, 28));
+        assert_eq!(civil_with_offset(0, 0), (1970, 1, 1));
+    }
+
+    #[test]
+    fn offset_moves_the_date_across_midnight() {
+        // 2000-02-29 00:00 UTC is still Feb 28 at UTC-5 and Feb 29 at UTC+9.
+        assert_eq!(civil_with_offset(951_782_400, -5 * 3600), (2000, 2, 28));
+        assert_eq!(civil_with_offset(951_782_400, 9 * 3600), (2000, 2, 29));
+        // The epoch is Dec 31, 1969 west of Greenwich.
+        assert_eq!(civil_with_offset(0, -3600), (1969, 12, 31));
+    }
+
+    #[test]
+    fn local_offset_is_a_whole_number_of_minutes_within_a_day() {
+        let o = local_offset_seconds();
+        assert_eq!(o % 60, 0);
+        assert!(o.abs() <= 14 * 3600, "offset {o}");
+        eprintln!("local offset seconds: {o}");
     }
 }
