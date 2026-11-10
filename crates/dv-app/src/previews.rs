@@ -140,6 +140,22 @@ impl Pipeline {
         (q.picks.len(), q.rest.len())
     }
 
+    /// Drops every queued job for `serial`. Running jobs finish; their results arrive and the
+    /// state layer decides what to do with them.
+    pub fn cancel(&self, serial: u32) {
+        let mut q = self.shared.queues.lock().unwrap();
+        let before = q.picks.len();
+        q.picks.retain(|j| j.serial != serial);
+        let removed_picks = before - q.picks.len();
+        q.picks_submitted = q.picks_submitted.saturating_sub(removed_picks);
+        q.rest.retain(|j| j.serial != serial);
+        if q.picks_submitted == q.picks_done {
+            q.picks_submitted = 0;
+            q.picks_done = 0;
+            q.picks_started = None;
+        }
+    }
+
     /// Stops the workers after their current job. Queued jobs are dropped.
     pub fn shutdown(mut self) {
         self.shared.queues.lock().unwrap().stop = true;
@@ -544,5 +560,31 @@ mod tests {
             (0, 0),
             "an IO error must not poison the cache"
         );
+    }
+
+    #[test]
+    fn cancel_removes_queued_jobs_for_one_serial_only() {
+        let drive = tempfile::tempdir().unwrap();
+        let cache_dir = tempfile::tempdir().unwrap();
+        for i in 0..4 {
+            std::fs::write(drive.path().join(format!("f{i}.jpg")), jpg_bytes(200, 100)).unwrap();
+        }
+        let (tx, _rx) = mpsc::channel();
+        let wake: Wake = Arc::new(|| {});
+        let pipe = Pipeline::start(cache_dir.path().to_path_buf(), 1, tx, wake);
+        pipe.pause_for_test();
+        let mut a = job(drive.path(), "f0.jpg", FileKind::Photo);
+        a.serial = 1;
+        let mut b = job(drive.path(), "f1.jpg", FileKind::Photo);
+        b.serial = 2;
+        let mut c = job(drive.path(), "f2.jpg", FileKind::Photo);
+        c.serial = 1;
+        pipe.submit(Tier::Picks, vec![a, b]);
+        pipe.submit(Tier::Rest, vec![c]);
+        assert_eq!(pipe.pending(), (2, 1));
+        pipe.cancel(1);
+        assert_eq!(pipe.pending(), (1, 0));
+        pipe.resume_for_test();
+        pipe.shutdown();
     }
 }

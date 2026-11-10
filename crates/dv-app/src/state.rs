@@ -1,9 +1,10 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{self, Receiver};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::time::Duration;
 
 use dv_cache::Cache;
-use dv_drives::Drive;
+use dv_drives::{Drive, DriveEvent};
 use dv_scan::{
     Bucket, Date, FileEntry, FileKind, PICKS, Progress, Project, ScanMsg, Stats, Tree,
     contact_sheet_picks, scan_in_background,
@@ -33,6 +34,8 @@ pub enum ScanStatus {
     Scanning,
     Done,
     Failed(String),
+    /// The drive was unplugged. Its last good tree stays on screen.
+    Disconnected,
 }
 
 #[derive(Clone, Debug)]
@@ -54,6 +57,11 @@ pub struct State {
     pub stars: HashSet<PathBuf>,
     rx: Option<Receiver<(u32, ScanMsg)>>,
     prx: Option<Receiver<PreviewMsg>>,
+    drx: Option<Receiver<DriveEvent>>,
+    watcher: Option<dv_drives::WatchHandle>,
+    /// Shared scan channel and waker, set by `setup`; `None` in tests that never ran it.
+    scan_tx: Option<Sender<(u32, ScanMsg)>>,
+    wake: Option<Waker>,
     pipeline: Option<Pipeline>,
     images: Option<ImageCache>,
     /// Test-only: every preview result in arrival order, planned or not.
@@ -104,35 +112,95 @@ pub fn setup(s: &mut State, wake: Waker) {
     }
     let (tx, rx) = mpsc::channel::<(u32, ScanMsg)>();
     s.rx = Some(rx);
-    for drive in dv_drives::candidates() {
+    s.scan_tx = Some(tx);
+    s.wake = Some(wake.clone());
+    let initial = dv_drives::candidates();
+    for drive in initial.iter().cloned() {
         let serial = drive.serial;
-        let (dtx, drx) = mpsc::channel::<ScanMsg>();
-        let status = match scan_in_background(drive.root(), dtx, wake.clone()) {
-            Ok(_) => {
-                // Tag each message with its serial on a tiny relay thread; the scanner stays
-                // generic. Wake again after forwarding: the scanner's own wake can fire before
-                // the relay has put the message on the shared channel, and a poll that finds
-                // it empty sleeps on.
-                let relay_tx = tx.clone();
-                let relay_wake = wake.clone();
-                std::thread::spawn(move || {
-                    for msg in drx {
-                        if relay_tx.send((serial, msg)).is_err() {
-                            break;
-                        }
-                        (*relay_wake)();
-                    }
-                });
-                ScanStatus::Scanning
-            }
-            Err(e) => ScanStatus::Failed(format!("could not start scan: {e}")),
-        };
+        let root = drive.root();
         s.drives.push(DriveView {
             drive,
             tree: None,
             progress: Progress::default(),
-            status,
+            status: ScanStatus::Scanning,
         });
+        start_scan(s, serial, root);
+    }
+    let (dtx, drx) = mpsc::channel::<DriveEvent>();
+    s.drx = Some(drx);
+    s.watcher = Some(dv_drives::watch(Duration::from_secs(2), initial, dtx, wake));
+}
+
+/// Starts a scan of `root` for the drive with `serial`, whose view is already `Scanning`. A
+/// relay thread tags each message with the serial for the shared channel; the scanner stays
+/// generic. Without `setup`'s channel and waker (tests) it only leaves the drive `Scanning`.
+fn start_scan(s: &mut State, serial: u32, root: PathBuf) {
+    let (Some(tx), Some(wake)) = (s.scan_tx.clone(), s.wake.clone()) else {
+        return;
+    };
+    let (dtx, drx) = mpsc::channel::<ScanMsg>();
+    match scan_in_background(root, dtx, wake.clone()) {
+        Ok(_) => {
+            // Wake again after forwarding: the scanner's own wake can fire before the relay has
+            // put the message on the shared channel, and a poll that finds it empty sleeps on.
+            std::thread::spawn(move || {
+                for msg in drx {
+                    if tx.send((serial, msg)).is_err() {
+                        break;
+                    }
+                    (*wake)();
+                }
+            });
+        }
+        Err(e) => {
+            if let Some(v) = s.drives.iter_mut().find(|d| d.drive.serial == serial) {
+                v.status = ScanStatus::Failed(format!("could not start scan: {e}"));
+            }
+        }
+    }
+}
+
+/// A drive arrived or was removed. Removal keeps the last good tree, picks and tiles on screen
+/// and drops the drive's queued preview jobs; arrival of a known serial rescans it in place.
+/// True when state changed.
+pub fn apply_drive(s: &mut State, e: DriveEvent) -> bool {
+    match e {
+        DriveEvent::Arrived(d) => {
+            let serial = d.serial;
+            let root = d.root();
+            if let Some(v) = s.drives.iter_mut().find(|v| v.drive.serial == serial) {
+                if v.status != ScanStatus::Disconnected {
+                    return false;
+                }
+                v.drive = d;
+                v.status = ScanStatus::Scanning;
+                v.progress = Progress::default();
+            } else {
+                s.drives.push(DriveView {
+                    drive: d,
+                    tree: None,
+                    progress: Progress::default(),
+                    status: ScanStatus::Scanning,
+                });
+            }
+            s.picks.retain(|(ser, _), _| *ser != serial);
+            s.thumbs.retain(|(ser, _), _| *ser != serial);
+            start_scan(s, serial, root);
+            true
+        }
+        DriveEvent::Removed(serial) => {
+            let Some(v) = s.drives.iter_mut().find(|v| v.drive.serial == serial) else {
+                return false;
+            };
+            if v.status == ScanStatus::Disconnected {
+                return false;
+            }
+            v.status = ScanStatus::Disconnected;
+            if let Some(p) = s.pipeline.as_ref() {
+                p.cancel(serial);
+            }
+            true
+        }
     }
 }
 
@@ -142,6 +210,9 @@ pub fn apply(s: &mut State, serial: u32, msg: ScanMsg) -> bool {
     let Some(view) = s.drives.iter_mut().find(|d| d.drive.serial == serial) else {
         return false;
     };
+    if view.status == ScanStatus::Disconnected {
+        return false;
+    }
     let mut plan = false;
     match msg {
         ScanMsg::Progress(p) => view.progress = p,
@@ -248,6 +319,12 @@ fn drain(s: &mut State) -> bool {
         let pending: Vec<(u32, ScanMsg)> = rx.try_iter().collect();
         for (serial, msg) in pending {
             changed |= apply(s, serial, msg);
+        }
+    }
+    if let Some(drx) = s.drx.as_ref() {
+        let pending: Vec<DriveEvent> = drx.try_iter().collect();
+        for e in pending {
+            changed |= apply_drive(s, e);
         }
     }
     if let Some(prx) = s.prx.as_ref() {
@@ -703,5 +780,61 @@ mod tests {
             s.thumbs.get(&(1, PathBuf::from("c.jpg"))),
             Some(ThumbState::Failed)
         ));
+    }
+
+    #[test]
+    fn removal_marks_disconnected_keeps_the_tree_and_ignores_late_scan_results() {
+        let mut s = State::default();
+        fixture(&mut s);
+        let serial = s.drives[0].drive.serial;
+        assert!(apply_drive(&mut s, DriveEvent::Removed(serial)));
+        assert_eq!(s.drives[0].status, ScanStatus::Disconnected);
+        assert!(s.drives[0].tree.is_some());
+        let empty = Tree {
+            root: PathBuf::from("F:\\"),
+            buckets: vec![],
+            loose: Stats::default(),
+        };
+        assert!(!apply(&mut s, serial, ScanMsg::Done(empty)));
+        assert_eq!(
+            s.drives[0].tree.as_ref().unwrap().buckets.len(),
+            2,
+            "last good tree kept"
+        );
+    }
+
+    #[test]
+    fn arrival_of_a_new_serial_adds_a_scanning_drive() {
+        let mut s = State::default();
+        let d = Drive {
+            letter: 'X',
+            label: "Card".into(),
+            serial: 99,
+            filesystem: "exFAT".into(),
+            total_bytes: 10,
+            free_bytes: 5,
+            removable: true,
+        };
+        assert!(apply_drive(&mut s, DriveEvent::Arrived(d.clone())));
+        assert_eq!(s.drives.len(), 1);
+        assert_eq!(s.drives[0].status, ScanStatus::Scanning);
+        assert_eq!(s.drives[0].drive, d);
+    }
+
+    #[test]
+    fn re_arrival_of_a_disconnected_drive_rescans_in_place() {
+        let mut s = State::default();
+        fixture(&mut s);
+        let d = s.drives[0].drive.clone();
+        apply_drive(&mut s, DriveEvent::Removed(d.serial));
+        assert!(apply_drive(&mut s, DriveEvent::Arrived(d.clone())));
+        assert_eq!(s.drives.len(), 1);
+        assert_eq!(s.drives[0].status, ScanStatus::Scanning);
+    }
+
+    #[test]
+    fn removing_an_unknown_serial_changes_nothing() {
+        let mut s = State::default();
+        assert!(!apply_drive(&mut s, DriveEvent::Removed(12345)));
     }
 }

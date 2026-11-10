@@ -2,6 +2,7 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -91,21 +92,74 @@ pub fn diff(before: &[Drive], after: &[Drive]) -> Vec<DriveEvent> {
     events
 }
 
-/// Polls the volume list every `interval` and reports changes. Exits when the receiver is gone,
-/// or when the caller has dropped every other reference to `wake` (so tests do not leak threads).
+/// Keeps the watcher thread running; stop it with [`WatchHandle::stop`]. Dropping the handle
+/// asks the thread to stop without waiting for it.
+pub struct WatchHandle {
+    stop: Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl WatchHandle {
+    /// Asks the watcher to stop and waits for it. Returns within about 100 ms.
+    pub fn stop(mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+
+    #[cfg(test)]
+    fn is_finished(&self) -> bool {
+        self.thread.as_ref().is_none_or(|t| t.is_finished())
+    }
+}
+
+impl Drop for WatchHandle {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+    }
+}
+
+/// Polls the volume list every `interval` and reports changes against `initial`; callers seed
+/// `initial` with `candidates()` so only later changes are reported. The thread exits when the
+/// receiver is gone or when the returned handle is stopped or dropped.
 pub fn watch(
     interval: Duration,
     initial: Vec<Drive>,
     tx: Sender<DriveEvent>,
     wake: Wake,
-) -> JoinHandle<()> {
-    std::thread::Builder::new()
+) -> WatchHandle {
+    spawn_watch(interval, initial, tx, wake, candidates)
+}
+
+fn spawn_watch(
+    interval: Duration,
+    initial: Vec<Drive>,
+    tx: Sender<DriveEvent>,
+    wake: Wake,
+    lister: fn() -> Vec<Drive>,
+) -> WatchHandle {
+    let stop = Arc::new(AtomicBool::new(false));
+    let flag = stop.clone();
+    let thread = std::thread::Builder::new()
         .name("dv-drives-watch".into())
         .spawn(move || {
+            const SLICE: Duration = Duration::from_millis(100);
             let mut last = initial;
             loop {
-                std::thread::sleep(interval);
-                let now = candidates();
+                let mut slept = Duration::ZERO;
+                while slept < interval {
+                    if flag.load(Ordering::SeqCst) {
+                        return;
+                    }
+                    let step = SLICE.min(interval - slept);
+                    std::thread::sleep(step);
+                    slept += step;
+                }
+                if flag.load(Ordering::SeqCst) {
+                    return;
+                }
+                let now = lister();
                 let events = diff(&last, &now);
                 last = now;
                 for e in events {
@@ -114,12 +168,13 @@ pub fn watch(
                     }
                     (*wake)();
                 }
-                if Arc::strong_count(&wake) == 1 {
-                    return;
-                }
             }
         })
-        .expect("spawn drive watcher")
+        .expect("spawn drive watcher");
+    WatchHandle {
+        stop,
+        thread: Some(thread),
+    }
 }
 
 #[cfg(test)]
@@ -203,24 +258,43 @@ mod tests {
     }
 
     #[test]
+    fn watch_stops_when_asked() {
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let wake: Wake = std::sync::Arc::new(|| {});
+        let handle = watch(Duration::from_secs(30), list(), tx, wake);
+        let start = std::time::Instant::now();
+        handle.stop();
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "stop must not wait out the interval"
+        );
+    }
+
+    #[test]
     fn watch_exits_when_the_receiver_is_dropped() {
+        fn one_drive() -> Vec<Drive> {
+            vec![Drive {
+                letter: 'X',
+                label: "Card".into(),
+                serial: 99,
+                filesystem: "exFAT".into(),
+                total_bytes: 10,
+                free_bytes: 5,
+                removable: true,
+            }]
+        }
         let (tx, rx) = std::sync::mpsc::channel();
         let wake: Wake = std::sync::Arc::new(|| {});
-        let h = watch(
-            std::time::Duration::from_millis(20),
-            list(),
-            tx,
-            wake.clone(),
-        );
+        // Empty initial list: the first tick emits Arrived for the drive, and the send fails.
+        let handle = spawn_watch(Duration::from_millis(20), Vec::new(), tx, wake, one_drive);
         drop(rx);
-        drop(wake);
         let start = std::time::Instant::now();
-        while !h.is_finished() {
+        while !handle.is_finished() {
             assert!(
-                start.elapsed() < std::time::Duration::from_secs(5),
+                start.elapsed() < Duration::from_secs(5),
                 "watcher did not exit"
             );
-            std::thread::sleep(std::time::Duration::from_millis(10));
+            std::thread::sleep(Duration::from_millis(10));
         }
     }
 }
