@@ -2,12 +2,19 @@
 
 pub mod cache_ops;
 pub mod format;
+pub mod info;
 pub mod previews;
+pub mod project;
 pub mod state;
 pub mod theme;
 pub mod view;
 
-pub use state::{DriveView, ScanStatus, State, ThumbState, fixture, plan_previews, poll, setup};
+pub use info::{InfoMsg, ProjectInfo};
+pub use project::{Group, ProjectModel, View};
+pub use state::{
+    DriveView, ScanStatus, State, ThumbState, close_project, fixture, open_project, open_starred,
+    plan_previews, poll, setup, show_more_in,
+};
 pub use view::view;
 
 use rune::AppSpec;
