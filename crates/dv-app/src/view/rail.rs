@@ -34,7 +34,7 @@ pub fn rail(s: &State) -> El {
     let status = if s.drives.iter().any(|d| d.status == ScanStatus::Scanning) {
         format!("Scanning. {} files so far.", format::count(files))
     } else if s.drives.is_empty() {
-        "No drives to show.".to_string()
+        "Waiting for a drive.".to_string()
     } else {
         format!("{} files.", format::count(files))
     };
@@ -63,7 +63,7 @@ fn drive_card(d: &DriveView) -> El {
         .child(el().grow(frac.max(0.01)).h(8.0).radius(2.0).fill(p.text2))
         .child(el().grow((1.0 - frac).max(0.0)));
     col()
-        .key(format!("drive-{}", d.drive.letter))
+        .key(format!("drive-{:08X}", d.drive.serial))
         .padding(12.0)
         .gap(10.0)
         .radius(RADIUS_CARD)
@@ -97,9 +97,13 @@ fn drive_card(d: &DriveView) -> El {
                         .color(p.text2),
                 )
                 .child(
-                    text(format!("{} free", format::bytes(d.drive.free_bytes)))
-                        .font(theme::MONO)
-                        .color(p.muted),
+                    text(if d.status == ScanStatus::Disconnected {
+                        "Disconnected".to_string()
+                    } else {
+                        format!("{} free", format::bytes(d.drive.free_bytes))
+                    })
+                    .font(theme::MONO)
+                    .color(p.muted),
                 ),
         )
 }

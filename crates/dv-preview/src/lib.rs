@@ -2,6 +2,7 @@
 
 pub mod arw;
 pub(crate) mod exif;
+pub mod video;
 
 use std::fmt;
 
@@ -12,6 +13,11 @@ pub enum PreviewError {
     NoEmbeddedJpeg,
     BadJpeg(String),
     Unsupported(&'static str),
+    /// A decoder this file needs is not installed (no Shell frame and no ffmpeg). Not a
+    /// verdict on the file: installing the decoder fixes it.
+    NoDecoder(&'static str),
+    /// A decoder ran and could not read the file.
+    Decode(String),
 }
 
 impl fmt::Display for PreviewError {
@@ -22,6 +28,8 @@ impl fmt::Display for PreviewError {
             PreviewError::NoEmbeddedJpeg => write!(f, "no embedded JPEG preview"),
             PreviewError::BadJpeg(s) => write!(f, "bad JPEG: {s}"),
             PreviewError::Unsupported(what) => write!(f, "unsupported: {what}"),
+            PreviewError::NoDecoder(what) => write!(f, "no decoder: {what}"),
+            PreviewError::Decode(s) => write!(f, "decode failed: {s}"),
         }
     }
 }
@@ -40,16 +48,18 @@ pub use thumb::{THUMB_LONG_EDGE, THUMB_QUALITY, TILE_LONG_EDGE, Thumb};
 
 use std::path::Path;
 
-/// What kind of file `for_file` is looking at. Videos are not previewed in this milestone.
+/// What kind of file `for_file` is looking at.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
     Raw,
     Photo,
+    Video,
 }
 
 /// A stored-size thumbnail for one file: ARW through its embedded preview, JPG by decoding
 /// the file. Reads the ARW's header and preview only; streams the JPG through a buffered reader.
 /// An ARW's preview JPEG has no EXIF, so the ARW's own IFD0 orientation turns it upright.
+/// A video goes through the Windows Shell's thumbnailer, then ffmpeg (see `video`).
 pub fn for_file(path: &Path, kind: Kind) -> Result<Thumb, PreviewError> {
     match kind {
         Kind::Raw => {
@@ -61,6 +71,7 @@ pub fn for_file(path: &Path, kind: Kind) -> Result<Thumb, PreviewError> {
             let reader = std::io::BufReader::with_capacity(256 * 1024, file);
             thumb::make_from_reader(reader, THUMB_LONG_EDGE)
         }
+        Kind::Video => video::thumbnail(path, THUMB_LONG_EDGE),
     }
 }
 
@@ -69,6 +80,18 @@ mod tests {
     use super::*;
     use image::codecs::jpeg::JpegEncoder;
     use image::{DynamicImage, ImageBuffer, Rgb};
+
+    #[test]
+    fn new_error_variants_display() {
+        assert_eq!(
+            PreviewError::NoDecoder("video").to_string(),
+            "no decoder: video"
+        );
+        assert_eq!(
+            PreviewError::Decode("ffmpeg failed: x".into()).to_string(),
+            "decode failed: ffmpeg failed: x"
+        );
+    }
 
     #[test]
     fn a_portrait_arw_becomes_an_upright_thumb_via_the_ifd0_orientation() {

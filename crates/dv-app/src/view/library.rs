@@ -18,34 +18,80 @@ pub fn library(s: &State) -> El {
         return page.child(
             col()
                 .gap(8.0)
-                .child(text("No drives to show").font(theme::TITLE).color(p.text))
-                .child(text("Plug in a drive. DriveViewer lists every drive except the one Windows runs from.").font(theme::UI).color(p.text2).wrap()),
+                .child(text("Waiting for a drive").font(theme::TITLE).color(p.text))
+                .child(
+                    text("Plug in a card or an SSD. It appears here within a couple of seconds.")
+                        .font(theme::UI)
+                        .color(p.text2)
+                        .wrap(),
+                ),
         );
     }
 
     for d in &s.drives {
+        let serial = d.drive.serial;
+        let status = match d.status {
+            ScanStatus::Scanning => "Scanning",
+            ScanStatus::Disconnected => "Disconnected",
+            ScanStatus::Failed(_) => "Could not read",
+            ScanStatus::Done => "",
+        };
+        let name = if d.drive.label.is_empty() {
+            format!("Drive {}", d.drive.letter)
+        } else {
+            d.drive.label.clone()
+        };
+        let mut head = row()
+            .key(format!("drive-head-{serial:08X}"))
+            .items_end()
+            .gap(14.0)
+            .child(text(name).font(theme::H1).color(p.text))
+            .child(
+                text(format!("{}:", d.drive.letter))
+                    .font(theme::MONO)
+                    .color(p.muted),
+            )
+            .child(
+                text(format!(
+                    "{} of {}",
+                    format::bytes(d.drive.used_bytes()),
+                    format::bytes(d.drive.total_bytes)
+                ))
+                .font(theme::MONO)
+                .color(p.muted),
+            );
+        if !status.is_empty() {
+            head = head.child(text(status).font(theme::UI).color(p.text2));
+        }
+        let mut set = col()
+            .key(format!("drive-set-{serial:08X}"))
+            .w_full()
+            .gap(28.0)
+            .child(head);
+
         match (&d.tree, &d.status) {
             (Some(tree), _) => {
                 if tree.buckets.is_empty() {
-                    page = page.child(
+                    set = set.child(
                         text(format!("No project folders on {}:", d.drive.letter))
                             .font(theme::UI)
                             .color(p.text2),
                     );
                 }
                 for b in &tree.buckets {
-                    page = page.child(shelf(s, d.drive.serial, b));
+                    set = set.child(shelf(s, serial, b));
                 }
             }
             (None, ScanStatus::Failed(e)) => {
-                page = page.child(
+                set = set.child(
                     text(format!("Could not read {}: {e}", d.drive.letter))
                         .font(theme::UI)
                         .color(p.text2),
                 );
             }
+            (None, ScanStatus::Disconnected) => {}
             (None, _) => {
-                page = page.child(
+                set = set.child(
                     text(format!(
                         "Scanning {}:  {} files so far",
                         d.drive.letter,
@@ -56,6 +102,10 @@ pub fn library(s: &State) -> El {
                 );
             }
         }
+        if d.status == ScanStatus::Disconnected {
+            set = set.opacity(0.45);
+        }
+        page = page.child(set);
     }
     page
 }
