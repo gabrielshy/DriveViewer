@@ -65,3 +65,12 @@ Design consequences for the M2 plan:
 - Optional: ffmpeg `-f rawvideo -pix_fmt rgb24` into `encode_rgb` to skip the MJPEG round trip.
 - The real-drive MP4 test should skip rather than panic when the folder has no MP4.
 - Milestone 6: when ffmpeg appears later, previously `NoDecoder` videos are simply retried on the next plan (not cached), so no migration is needed.
+
+## From the Milestone 2b final review (2026-11-09)
+- `NoDecoder` is never cached, so a machine without ffmpeg re-runs two Shell `GetImage` calls per video pick on every launch (about 0.65 s each). Middle ground: record `failed` with a `no decoder:` reason and treat such rows as misses when ffmpeg is available at startup.
+- Re-plug clears `picks` and `thumbs` on `Arrived`, so shelves blank until the rescan finishes (about 120 ms warm). Clearing on the new `Done` instead would avoid the flash.
+- A yank-and-replug inside one 2 s poll interval is invisible to the watcher (serial set unchanged); `WM_DEVICECHANGE` in M6 fixes it.
+- Consider `COINIT_MULTITHREADED` for long-lived preview workers.
+- One-time check that no `Thumbs.db` appears on a viewed drive after Shell thumbnailing (Windows writes only the central thumbcache by default).
+- Spec 8's film-strip glyph for `NoDecoder` video tiles and a Settings note about ffmpeg are not done.
+- The poll calls `GetVolumeInformationW` on every volume every 2 s; an external HDD may never spin down while the app runs. M6's event-driven watcher removes the poll.

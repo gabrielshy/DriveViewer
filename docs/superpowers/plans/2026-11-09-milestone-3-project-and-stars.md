@@ -174,3 +174,8 @@ tests/acceptance/project-stars.ps1  NEW
 - Spec coverage: spec 6.7 (views, visible-row handles) is satisfied by page-based demand tiles rather than virtualization; spec section 2 "star photos and videos" and "starred items lead their folder's contact sheet" are Tasks 3 and 5; "Project screen with groups, starring, picks leading the contact sheet" is the whole milestone.
 - Hard constraints: stars written by the cache-writer thread; `explorer` spawned from a thread; EXIF on a worker; UI thread never opens a file.
 - Type consistency: `Tier::Demand` in Tasks 3 and 4; `View` and `ProjectModel` in Tasks 4 and 5; `is_starred`/`toggle_star` in Tasks 3 and 5; keys listed in Global Constraints used in Tasks 5 and 6.
+
+## Addenda from the Milestone 2b final review
+- `Pipeline::cancel(serial)` must also clear Demand jobs for that serial (Task 3).
+- The Project screen refuses to submit Demand tiles while the drive is `Disconnected` and shows the word "Disconnected" in the header; tiles already in `thumbs` keep rendering (Task 4 and 5).
+- Workers with index at or above the ffmpeg cap skip video jobs (done in 2b), so Demand tiles for photos never wait behind a video burst; Demand video tiles still take an ffmpeg slot.
