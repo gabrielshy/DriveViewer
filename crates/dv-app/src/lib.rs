@@ -1,5 +1,6 @@
 //! DriveViewer: the Rune app crate. Everything that knows about Rune lives here.
 
+pub mod cache_ops;
 pub mod format;
 pub mod previews;
 pub mod state;
