@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use dv_cache::Cache;
 use dv_drives::{Drive, DriveEvent};
@@ -66,6 +66,8 @@ pub struct State {
     wake: Option<Waker>,
     pipeline: Option<Pipeline>,
     images: Option<ImageCache>,
+    /// When `plan_previews` last ran, for the `DV_TIMING` video pick line.
+    picks_planned_at: Option<Instant>,
     /// Test-only: every preview result in arrival order, planned or not.
     #[cfg(test)]
     pub(crate) preview_order: Vec<PathBuf>,
@@ -177,10 +179,22 @@ fn start_scan(s: &mut State, serial: u32, root: PathBuf) {
 /// A drive arrived or was removed. Removal keeps the last good tree, picks and tiles on screen
 /// and drops the drive's queued preview jobs; arrival of a known serial rescans it in place.
 /// True when state changed.
+/// `DV_TIMING` only: wall-clock Unix ms, so an outside script can time arrival and removal.
+fn log_drive_event(what: &str, letter: char, serial: u32) {
+    if std::env::var_os("DV_TIMING").is_some() {
+        let ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0);
+        eprintln!("dv: drive {what} {letter}: serial {serial:08X} at unix ms {ms}");
+    }
+}
+
 pub fn apply_drive(s: &mut State, e: DriveEvent) -> bool {
     match e {
         DriveEvent::Arrived(d) => {
             let serial = d.serial;
+            log_drive_event("arrived", d.letter, serial);
             let root = d.root();
             if let Some(v) = s.drives.iter_mut().find(|v| v.drive.serial == serial) {
                 if v.status != ScanStatus::Disconnected {
@@ -207,6 +221,7 @@ pub fn apply_drive(s: &mut State, e: DriveEvent) -> bool {
             let Some(v) = s.drives.iter_mut().find(|v| v.drive.serial == serial) else {
                 return false;
             };
+            log_drive_event("removed", v.drive.letter, serial);
             if v.status == ScanStatus::Disconnected {
                 return false;
             }
@@ -332,6 +347,7 @@ pub fn plan_previews(s: &mut State, serial: u32) {
             preview_workers()
         );
     }
+    s.picks_planned_at = Some(Instant::now());
     if let Some(p) = s.pipeline.as_ref() {
         p.submit(Tier::Picks, pick_jobs);
         p.submit(Tier::Rest, rest_jobs);
@@ -369,6 +385,18 @@ fn drain(s: &mut State) -> bool {
 fn apply_preview(s: &mut State, m: PreviewMsg) -> bool {
     #[cfg(test)]
     s.preview_order.push(m.rel_path.clone());
+    if m.tier == Tier::Picks
+        && m.result.is_ok()
+        && dv_scan::kind_of(&m.rel_path) == FileKind::Video
+        && std::env::var_os("DV_TIMING").is_some()
+        && let Some(t0) = s.picks_planned_at
+    {
+        eprintln!(
+            "dv: video pick tile {} at {} ms",
+            m.rel_path.display(),
+            t0.elapsed().as_millis()
+        );
+    }
     let key = (m.serial, m.rel_path);
     if !s.thumbs.contains_key(&key) {
         // Not planned (a Rest-tier file we do not show yet, or a stale drive). Remember

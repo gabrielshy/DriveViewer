@@ -28,3 +28,7 @@ cold:
 # Warm start: cache intact.
 warm:
     powershell -Command "$env:DV_TIMING='1'; cargo run -p dv-app"
+
+# Scripted arrival and removal with a `subst` drive (needs Windows; about 40 s).
+accept:
+    powershell -ExecutionPolicy Bypass -File tests/acceptance/subst-arrival.ps1

@@ -45,7 +45,7 @@ pub fn library(s: &State) -> El {
             .key(format!("drive-head-{serial:08X}"))
             .items_end()
             .gap(14.0)
-            .child(text(name).font(theme::TITLE).color(p.text))
+            .child(text(name).font(theme::H1).color(p.text))
             .child(
                 text(format!("{}:", d.drive.letter))
                     .font(theme::MONO)
@@ -89,6 +89,7 @@ pub fn library(s: &State) -> El {
                         .color(p.text2),
                 );
             }
+            (None, ScanStatus::Disconnected) => {}
             (None, _) => {
                 set = set.child(
                     text(format!(
