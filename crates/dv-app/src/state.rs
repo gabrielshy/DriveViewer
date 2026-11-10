@@ -44,6 +44,8 @@ pub struct DriveView {
     pub tree: Option<Tree>,
     pub progress: Progress,
     pub status: ScanStatus,
+    /// Bumped by every `start_scan`; results tagged with an older value are stale.
+    pub scan_gen: u32,
 }
 
 #[derive(Default)]
@@ -55,12 +57,12 @@ pub struct State {
     pub thumbs: HashMap<(u32, PathBuf), ThumbState>,
     /// Starred files by rel_path. Empty until Milestone 3.
     pub stars: HashSet<PathBuf>,
-    rx: Option<Receiver<(u32, ScanMsg)>>,
+    rx: Option<Receiver<(u32, u32, ScanMsg)>>,
     prx: Option<Receiver<PreviewMsg>>,
     drx: Option<Receiver<DriveEvent>>,
     watcher: Option<dv_drives::WatchHandle>,
     /// Shared scan channel and waker, set by `setup`; `None` in tests that never ran it.
-    scan_tx: Option<Sender<(u32, ScanMsg)>>,
+    scan_tx: Option<Sender<(u32, u32, ScanMsg)>>,
     wake: Option<Waker>,
     pipeline: Option<Pipeline>,
     images: Option<ImageCache>,
@@ -110,7 +112,7 @@ pub fn setup(s: &mut State, wake: Waker) {
     if !s.drives.is_empty() {
         return;
     }
-    let (tx, rx) = mpsc::channel::<(u32, ScanMsg)>();
+    let (tx, rx) = mpsc::channel::<(u32, u32, ScanMsg)>();
     s.rx = Some(rx);
     s.scan_tx = Some(tx);
     s.wake = Some(wake.clone());
@@ -123,6 +125,7 @@ pub fn setup(s: &mut State, wake: Waker) {
             tree: None,
             progress: Progress::default(),
             status: ScanStatus::Scanning,
+            scan_gen: 0,
         });
         start_scan(s, serial, root);
     }
@@ -135,6 +138,17 @@ pub fn setup(s: &mut State, wake: Waker) {
 /// relay thread tags each message with the serial for the shared channel; the scanner stays
 /// generic. Without `setup`'s channel and waker (tests) it only leaves the drive `Scanning`.
 fn start_scan(s: &mut State, serial: u32, root: PathBuf) {
+    let Some(generation) = s
+        .drives
+        .iter_mut()
+        .find(|d| d.drive.serial == serial)
+        .map(|v| {
+            v.scan_gen = v.scan_gen.wrapping_add(1);
+            v.scan_gen
+        })
+    else {
+        return;
+    };
     let (Some(tx), Some(wake)) = (s.scan_tx.clone(), s.wake.clone()) else {
         return;
     };
@@ -145,7 +159,7 @@ fn start_scan(s: &mut State, serial: u32, root: PathBuf) {
             // put the message on the shared channel, and a poll that finds it empty sleeps on.
             std::thread::spawn(move || {
                 for msg in drx {
-                    if tx.send((serial, msg)).is_err() {
+                    if tx.send((serial, generation, msg)).is_err() {
                         break;
                     }
                     (*wake)();
@@ -181,6 +195,7 @@ pub fn apply_drive(s: &mut State, e: DriveEvent) -> bool {
                     tree: None,
                     progress: Progress::default(),
                     status: ScanStatus::Scanning,
+                    scan_gen: 0,
                 });
             }
             s.picks.retain(|(ser, _), _| *ser != serial);
@@ -207,10 +222,24 @@ pub fn apply_drive(s: &mut State, e: DriveEvent) -> bool {
 /// One message into state. Unknown serials (a drive removed meanwhile) are dropped and
 /// return false; true means a drive matched and its state changed.
 pub fn apply(s: &mut State, serial: u32, msg: ScanMsg) -> bool {
+    let Some(generation) = s
+        .drives
+        .iter()
+        .find(|d| d.drive.serial == serial)
+        .map(|d| d.scan_gen)
+    else {
+        return false;
+    };
+    apply_gen(s, serial, generation, msg)
+}
+
+/// Like `apply`, but also drops messages from a scan generation other than the view's current
+/// one (a scan superseded by a re-plug). True means the message was applied.
+pub fn apply_gen(s: &mut State, serial: u32, generation: u32, msg: ScanMsg) -> bool {
     let Some(view) = s.drives.iter_mut().find(|d| d.drive.serial == serial) else {
         return false;
     };
-    if view.status == ScanStatus::Disconnected {
+    if view.scan_gen != generation || view.status == ScanStatus::Disconnected {
         return false;
     }
     let mut plan = false;
@@ -316,9 +345,9 @@ pub fn poll(s: &mut State, _now: f64, _tx: &mut Tx) -> bool {
 fn drain(s: &mut State) -> bool {
     let mut changed = false;
     if let Some(rx) = s.rx.as_ref() {
-        let pending: Vec<(u32, ScanMsg)> = rx.try_iter().collect();
-        for (serial, msg) in pending {
-            changed |= apply(s, serial, msg);
+        let pending: Vec<(u32, u32, ScanMsg)> = rx.try_iter().collect();
+        for (serial, generation, msg) in pending {
+            changed |= apply_gen(s, serial, generation, msg);
         }
     }
     if let Some(drx) = s.drx.as_ref() {
@@ -484,6 +513,7 @@ pub fn fixture(s: &mut State) {
             bucket_done: None,
         },
         status: ScanStatus::Done,
+        scan_gen: 0,
     }];
 }
 
@@ -541,11 +571,13 @@ mod tests {
             tree: None,
             progress: Progress::default(),
             status: ScanStatus::Scanning,
+            scan_gen: 0,
         });
         let (tx, rx) = mpsc::channel();
         s.rx = Some(rx);
         tx.send((
             9,
+            0,
             ScanMsg::Progress(Progress {
                 files: 7,
                 bytes: 70,
@@ -574,6 +606,7 @@ mod tests {
             tree: None,
             progress: Progress::default(),
             status: ScanStatus::Scanning,
+            scan_gen: 0,
         });
         apply(
             &mut s,
@@ -613,7 +646,7 @@ mod tests {
         let mut s = State::default();
         let (tx, rx) = mpsc::channel();
         s.rx = Some(rx);
-        tx.send((7, ScanMsg::Progress(Progress::default())))
+        tx.send((7, 0, ScanMsg::Progress(Progress::default())))
             .unwrap();
         assert!(!drain(&mut s));
     }
@@ -643,6 +676,7 @@ mod tests {
             tree: None,
             progress: Progress::default(),
             status: ScanStatus::Scanning,
+            scan_gen: 0,
         });
         let files: Vec<FileEntry> = (0..20)
             .map(|i| FileEntry {
@@ -836,5 +870,72 @@ mod tests {
     fn removing_an_unknown_serial_changes_nothing() {
         let mut s = State::default();
         assert!(!apply_drive(&mut s, DriveEvent::Removed(12345)));
+    }
+
+    fn empty_tree() -> Tree {
+        Tree {
+            root: PathBuf::from("F:\\"),
+            buckets: vec![],
+            loose: Stats::default(),
+        }
+    }
+
+    #[test]
+    fn stale_done_from_a_previous_scan_generation_is_dropped() {
+        let mut s = State::default();
+        fixture(&mut s);
+        let serial = s.drives[0].drive.serial;
+        s.drives[0].scan_gen = 1;
+        let stale = s.drives[0].scan_gen - 1;
+        assert!(!apply_gen(
+            &mut s,
+            serial,
+            stale,
+            ScanMsg::Done(empty_tree())
+        ));
+        assert_eq!(s.drives[0].tree.as_ref().unwrap().buckets.len(), 2);
+        let cur = s.drives[0].scan_gen;
+        assert!(apply_gen(&mut s, serial, cur, ScanMsg::Done(empty_tree())));
+        assert_eq!(s.drives[0].tree.as_ref().unwrap().buckets.len(), 0);
+    }
+
+    #[test]
+    fn re_arrival_clears_picks_and_thumbs_and_bumps_generation() {
+        let mut s = State::default();
+        fixture(&mut s);
+        let d = s.drives[0].drive.clone();
+        plan_previews(&mut s, d.serial);
+        assert!(s.picks.keys().any(|(ser, _)| *ser == d.serial));
+        let before = s.drives[0].scan_gen;
+        apply_drive(&mut s, DriveEvent::Removed(d.serial));
+        assert!(apply_drive(&mut s, DriveEvent::Arrived(d.clone())));
+        assert!(!s.picks.keys().any(|(ser, _)| *ser == d.serial));
+        assert!(!s.thumbs.keys().any(|(ser, _)| *ser == d.serial));
+        assert!(s.drives[0].scan_gen > before);
+    }
+
+    #[test]
+    fn progress_and_failed_are_ignored_while_disconnected() {
+        let mut s = State::default();
+        fixture(&mut s);
+        let serial = s.drives[0].drive.serial;
+        apply_drive(&mut s, DriveEvent::Removed(serial));
+        assert!(!apply(
+            &mut s,
+            serial,
+            ScanMsg::Progress(Progress::default())
+        ));
+        assert!(!apply(&mut s, serial, ScanMsg::Failed("x".into())));
+        assert_eq!(s.drives[0].status, ScanStatus::Disconnected);
+    }
+
+    #[test]
+    fn duplicate_removed_and_arrived_of_connected_serial_return_false() {
+        let mut s = State::default();
+        fixture(&mut s);
+        let d = s.drives[0].drive.clone();
+        assert!(!apply_drive(&mut s, DriveEvent::Arrived(d.clone())));
+        assert!(apply_drive(&mut s, DriveEvent::Removed(d.serial)));
+        assert!(!apply_drive(&mut s, DriveEvent::Removed(d.serial)));
     }
 }

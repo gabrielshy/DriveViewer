@@ -104,6 +104,7 @@ fn a_drive_with_no_project_folders_says_so() {
         }),
         progress: Progress::default(),
         status: ScanStatus::Done,
+        scan_gen: 0,
     });
     let mut rt = Runtime::new(s, view, (1440.0, 900.0), Env::new(true, 1.0));
     rt.frame(0.0);
