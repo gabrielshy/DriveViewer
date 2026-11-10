@@ -1,23 +1,39 @@
-//! Video thumbnails: the Windows Shell's thumbnailer first (it uses the codecs and the
-//! thumbnail cache the system already has), then a frame grabbed by ffmpeg, then give up.
+//! Video thumbnails: a frame grabbed by ffmpeg when it is installed, with the Windows Shell's
+//! thumbnailer as the fallback (and the first choice without ffmpeg), then give up.
 //! The Shell path uses COM, so it must only run on preview worker threads, never the UI thread.
 
 use std::io::{ErrorKind, Read};
 use std::path::Path;
 use std::process::{Command, Stdio};
-use std::sync::{Condvar, Mutex};
+use std::sync::{Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use crate::PreviewError;
 use crate::thumb::{self, Thumb};
 
-/// A thumbnail for the video at `path`, `long_edge` on its longer side at most. Tries the
-/// Windows Shell, then ffmpeg; `NoDecoder("video")` if the Shell gives no frame and there
-/// is no ffmpeg on the PATH.
+/// A thumbnail for the video at `path`, `long_edge` on its longer side at most.
+///
+/// With ffmpeg installed it goes first: Sony XAVC 10-bit 4:2:2 H.264 defeats Media
+/// Foundation, so the Shell only ever returns an icon for it (about 650 ms wasted per clip),
+/// while ffmpeg is the reliable path. The Shell stays as the fallback for a file ffmpeg could
+/// not decode, and as the first choice on machines without ffmpeg, where a missing Shell
+/// frame ends in `NoDecoder("video")`.
 pub fn thumbnail(path: &Path, long_edge: u32) -> Result<Thumb, PreviewError> {
     // A vanished file or a yanked drive is an IO error, not a verdict on the file.
     std::fs::metadata(path)?;
     let started = Instant::now();
+    let mut ffmpeg_err = None;
+    if ffmpeg_available() {
+        match ffmpeg_frame(path, long_edge) {
+            Ok(t) => {
+                log_path(path, "ffmpeg", started);
+                return Ok(t);
+            }
+            // Timeouts and vanished files say nothing about the file itself.
+            Err(e @ PreviewError::Io(_)) => return Err(e),
+            Err(e) => ffmpeg_err = Some(e),
+        }
+    }
     #[cfg(windows)]
     match shell::shell_thumbnail(path, long_edge) {
         Ok(t) => {
@@ -34,6 +50,9 @@ pub fn thumbnail(path: &Path, long_edge: u32) -> Result<Thumb, PreviewError> {
             }
         }
     }
+    if let Some(e) = ffmpeg_err {
+        return Err(e);
+    }
     match ffmpeg_frame(path, long_edge) {
         Ok(t) => {
             log_path(path, "ffmpeg", started);
@@ -42,6 +61,41 @@ pub fn thumbnail(path: &Path, long_edge: u32) -> Result<Thumb, PreviewError> {
         Err(PreviewError::NoDecoder(_)) => Err(PreviewError::NoDecoder("video")),
         Err(e) => Err(e),
     }
+}
+
+/// Whether `ffmpeg -version` runs, decided once per process.
+fn ffmpeg_available() -> bool {
+    static AVAILABLE: OnceLock<bool> = OnceLock::new();
+    *AVAILABLE.get_or_init(|| {
+        let mut cmd = Command::new("ffmpeg");
+        cmd.arg("-version")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+        let Ok(mut child) = cmd.spawn() else {
+            return false;
+        };
+        let started = Instant::now();
+        loop {
+            match child.try_wait() {
+                Ok(Some(status)) => return status.success(),
+                Ok(None) if started.elapsed() < Duration::from_secs(5) => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                _ => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return false;
+                }
+            }
+        }
+    })
 }
 
 fn timing() -> bool {
@@ -458,6 +512,13 @@ mod tests {
     fn ffmpeg_frame_reports_no_decoder_when_the_program_is_missing() {
         let r = ffmpeg_frame_with("definitely-not-a-program-dv", Path::new("nope.mp4"), 512);
         assert!(matches!(r, Err(PreviewError::NoDecoder("ffmpeg"))), "{r:?}");
+    }
+
+    #[test]
+    fn thumbnail_of_a_nonexistent_mp4_is_an_io_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let r = thumbnail(&dir.path().join("gone.mp4"), 512);
+        assert!(matches!(r, Err(PreviewError::Io(_))), "{r:?}");
     }
 
     #[test]
