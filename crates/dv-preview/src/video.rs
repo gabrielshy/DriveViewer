@@ -2,6 +2,7 @@
 //! thumbnailer as the fallback (and the first choice without ffmpeg), then give up.
 //! The Shell path uses COM, so it must only run on preview worker threads, never the UI thread.
 
+use std::ffi::{OsStr, OsString};
 use std::io::{ErrorKind, Read};
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -42,8 +43,11 @@ pub fn thumbnail(path: &Path, long_edge: u32) -> Result<Thumb, PreviewError> {
         }
         Err(e) => {
             if timing() {
+                let hr = shell::last_hresult()
+                    .map(|hr| format!(" (HRESULT 0x{:08X})", hr as u32))
+                    .unwrap_or_default();
                 eprintln!(
-                    "dv: shell thumbnail failed for {} after {} ms: {e}",
+                    "dv: shell thumbnail failed for {} after {} ms: {e}{hr}",
                     path.display(),
                     started.elapsed().as_millis()
                 );
@@ -63,39 +67,59 @@ pub fn thumbnail(path: &Path, long_edge: u32) -> Result<Thumb, PreviewError> {
     }
 }
 
-/// Whether `ffmpeg -version` runs, decided once per process.
+/// Whether an ffmpeg was found, decided once per process.
 fn ffmpeg_available() -> bool {
-    static AVAILABLE: OnceLock<bool> = OnceLock::new();
-    *AVAILABLE.get_or_init(|| {
-        let mut cmd = Command::new("ffmpeg");
-        cmd.arg("-version")
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-            cmd.creation_flags(CREATE_NO_WINDOW);
-        }
-        let Ok(mut child) = cmd.spawn() else {
-            return false;
-        };
-        let started = Instant::now();
-        loop {
-            match child.try_wait() {
-                Ok(Some(status)) => return status.success(),
-                Ok(None) if started.elapsed() < Duration::from_secs(5) => {
-                    std::thread::sleep(Duration::from_millis(10));
-                }
-                _ => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return false;
-                }
+    ffmpeg_program().is_some()
+}
+
+/// The ffmpeg to run, resolved once per process: an `ffmpeg.exe` next to the app's own
+/// executable wins, then `ffmpeg` on the PATH if `ffmpeg -version` runs; `None` without either.
+fn ffmpeg_program() -> Option<&'static OsStr> {
+    static PROGRAM: OnceLock<Option<OsString>> = OnceLock::new();
+    PROGRAM
+        .get_or_init(|| {
+            let bundled = std::env::current_exe()
+                .ok()
+                .and_then(|exe| exe.parent().map(|dir| dir.join("ffmpeg.exe")))
+                .filter(|p| p.is_file());
+            if let Some(p) = bundled {
+                return Some(p.into_os_string());
+            }
+            path_ffmpeg_runs().then(|| OsString::from("ffmpeg"))
+        })
+        .as_deref()
+}
+
+/// Whether `ffmpeg -version` from the PATH runs and succeeds within five seconds.
+fn path_ffmpeg_runs() -> bool {
+    let mut cmd = Command::new("ffmpeg");
+    cmd.arg("-version")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    let Ok(mut child) = cmd.spawn() else {
+        return false;
+    };
+    let started = Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return status.success(),
+            Ok(None) if started.elapsed() < Duration::from_secs(5) => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return false;
             }
         }
-    })
+    }
 }
 
 fn timing() -> bool {
@@ -112,14 +136,15 @@ fn log_path(path: &Path, via: &str, started: Instant) {
     }
 }
 
-/// One frame about a second in, from ffmpeg on the PATH. `NoDecoder("ffmpeg")` if there is
-/// no ffmpeg to run.
+/// One frame about a second in, from the resolved ffmpeg (see `ffmpeg_program`).
+/// `NoDecoder("ffmpeg")` if there is no ffmpeg to run.
 pub(crate) fn ffmpeg_frame(path: &Path, px: u32) -> Result<Thumb, PreviewError> {
-    ffmpeg_frame_with("ffmpeg", path, px)
+    let program = ffmpeg_program().unwrap_or(OsStr::new("ffmpeg"));
+    ffmpeg_frame_with(program, path, px)
 }
 
 pub(crate) fn ffmpeg_frame_with(
-    program: &str,
+    program: &OsStr,
     path: &Path,
     px: u32,
 ) -> Result<Thumb, PreviewError> {
@@ -138,7 +163,7 @@ pub(crate) const FFMPEG_TIMEOUT: Duration = Duration::from_secs(15);
 /// How often a running ffmpeg is checked for exit.
 const FFMPEG_POLL: Duration = Duration::from_millis(50);
 /// At most this many ffmpeg processes run at once, across every preview worker.
-pub(crate) const MAX_FFMPEG: usize = 4;
+pub const MAX_FFMPEG: usize = 4;
 
 /// A tiny counting semaphore over the running ffmpeg processes. Callers hold no cache locks
 /// while they wait on it.
@@ -181,7 +206,7 @@ fn drain<R: Read + Send + 'static>(pipe: Option<R>) -> std::thread::JoinHandle<V
 
 /// `Ok(None)` when ffmpeg ran cleanly but wrote no frame.
 fn run_ffmpeg(
-    program: &str,
+    program: &OsStr,
     path: &Path,
     px: u32,
     seek: Option<&str>,
@@ -202,6 +227,7 @@ fn run_ffmpeg(
         ))
         // Pinned so a run that decodes no keyframe ends cleanly with no output (and the
         // caller retries from the start) instead of failing to open the encoder at EOF.
+        // Verified with ffmpeg 9.0.2; recheck this pin when moving to another ffmpeg.
         .args(["-pix_fmt", "yuvj420p"])
         .args(["-q:v", "3", "-f", "image2pipe", "-vcodec", "mjpeg", "-"])
         .stdin(Stdio::null())
@@ -320,6 +346,13 @@ mod shell {
 
     thread_local! {
         static COM_READY: Cell<bool> = const { Cell::new(false) };
+        /// The HRESULT of this thread's last failed Shell call, for the `DV_TIMING` log.
+        static LAST_HRESULT: Cell<Option<i32>> = const { Cell::new(None) };
+    }
+
+    /// The HRESULT behind this thread's last `shell_thumbnail` failure, if a COM call failed.
+    pub(crate) fn last_hresult() -> Option<i32> {
+        LAST_HRESULT.get()
     }
 
     /// Joins this thread to a single-threaded apartment, once. Preview workers live for the
@@ -337,17 +370,20 @@ mod shell {
             COM_READY.set(true);
             Ok(())
         } else {
+            LAST_HRESULT.set(Some(hr.0));
             Err(PreviewError::Unsupported("COM unavailable"))
         }
     }
 
-    fn fail(_: windows::core::Error) -> PreviewError {
+    fn fail(e: windows::core::Error) -> PreviewError {
+        LAST_HRESULT.set(Some(e.code().0));
         PreviewError::Unsupported("no shell thumbnail")
     }
 
     /// The Shell's thumbnail for `path`, at least `px` on a side when it can, letterbox
     /// cropped and encoded as a stored thumbnail.
     pub(crate) fn shell_thumbnail(path: &Path, px: u32) -> Result<Thumb, PreviewError> {
+        LAST_HRESULT.set(None);
         ensure_com()?;
         let wide: Vec<u16> = path
             .as_os_str()
@@ -510,7 +546,11 @@ mod tests {
 
     #[test]
     fn ffmpeg_frame_reports_no_decoder_when_the_program_is_missing() {
-        let r = ffmpeg_frame_with("definitely-not-a-program-dv", Path::new("nope.mp4"), 512);
+        let r = ffmpeg_frame_with(
+            OsStr::new("definitely-not-a-program-dv"),
+            Path::new("nope.mp4"),
+            512,
+        );
         assert!(matches!(r, Err(PreviewError::NoDecoder("ffmpeg"))), "{r:?}");
     }
 
@@ -536,7 +576,7 @@ mod tests {
     fn ffmpeg_failing_on_a_vanished_file_is_an_io_error() {
         let dir = tempfile::tempdir().unwrap();
         let gone = dir.path().join("gone.mp4");
-        match run_ffmpeg("ffmpeg", &gone, 512, None) {
+        match run_ffmpeg(OsStr::new("ffmpeg"), &gone, 512, None) {
             Err(PreviewError::NoDecoder(_)) => eprintln!("skipping: ffmpeg not available"),
             r => assert!(matches!(r, Err(PreviewError::Io(_))), "{r:?}"),
         }

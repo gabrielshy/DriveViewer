@@ -11,6 +11,7 @@ use std::time::Instant;
 
 use dv_cache::{Cache, FileKey, Lookup};
 use dv_preview::thumb::tile_rgba;
+use dv_preview::video::MAX_FFMPEG;
 use dv_preview::{Kind, PreviewError, TILE_LONG_EDGE, for_file};
 use dv_scan::{FileEntry, FileKind, Wake};
 
@@ -57,6 +58,13 @@ struct Queues {
 struct Shared {
     queues: Mutex<Queues>,
     ready: Condvar,
+    /// Workers with an index below this take video jobs; the rest skip them. At most
+    /// `MAX_FFMPEG` ffmpeg processes run at once, so a worker beyond that would only park on
+    /// the ffmpeg slot while photos wait in the queue.
+    video_workers: usize,
+    /// Test-only: `(worker index, kind)` for every job taken, in order.
+    #[cfg(test)]
+    taken: Mutex<Vec<(usize, FileKind)>>,
 }
 
 pub struct Pipeline {
@@ -76,6 +84,18 @@ impl Pipeline {
         tx: Sender<PreviewMsg>,
         wake: Wake,
     ) -> Pipeline {
+        Pipeline::start_with_video_workers(cache_dir, workers, MAX_FFMPEG, tx, wake)
+    }
+
+    /// Like `start`, but only the first `video_workers` workers (at least one) take video
+    /// jobs; the others take photos and raws only.
+    pub fn start_with_video_workers(
+        cache_dir: PathBuf,
+        workers: usize,
+        video_workers: usize,
+        tx: Sender<PreviewMsg>,
+        wake: Wake,
+    ) -> Pipeline {
         let shared = Arc::new(Shared {
             queues: Mutex::new(Queues {
                 picks: VecDeque::new(),
@@ -87,6 +107,9 @@ impl Pipeline {
                 stop: false,
             }),
             ready: Condvar::new(),
+            video_workers: video_workers.max(1),
+            #[cfg(test)]
+            taken: Mutex::new(Vec::new()),
         });
         let stopped = Arc::new(AtomicBool::new(false));
         let starter_shared = shared.clone();
@@ -105,7 +128,7 @@ impl Pipeline {
                         let cache_dir = cache_dir.clone();
                         std::thread::Builder::new()
                             .name(format!("dv-preview-{i}"))
-                            .spawn(move || worker(shared, cache_dir, tx, wake))
+                            .spawn(move || worker(shared, i, cache_dir, tx, wake))
                             .expect("spawn preview worker")
                     })
                     .collect()
@@ -118,6 +141,7 @@ impl Pipeline {
         }
     }
 
+    /// Queues `jobs` and wakes every worker: one that skipped a video job must re-check.
     pub fn submit(&self, tier: Tier, jobs: Vec<PreviewJob>) {
         let mut q = self.shared.queues.lock().unwrap();
         match tier {
@@ -178,6 +202,12 @@ impl Pipeline {
         q.picks.iter().map(|j| j.entry.kind).collect()
     }
 
+    /// Test-only: `(worker index, kind)` for every job taken so far.
+    #[cfg(test)]
+    fn taken_for_test(&self) -> Vec<(usize, FileKind)> {
+        self.shared.taken.lock().unwrap().clone()
+    }
+
     #[cfg(test)]
     pub(crate) fn pause_for_test(&self) {
         self.shared.queues.lock().unwrap().paused = true;
@@ -199,22 +229,44 @@ impl Drop for Pipeline {
     }
 }
 
-fn next_job(shared: &Shared) -> Option<(Tier, PreviewJob)> {
+/// The next job for worker `worker_index`: picks first, then rest. A worker at or beyond
+/// `video_workers` skips video jobs and takes the first non-video one instead; with only
+/// videos queued it waits for the next submit.
+fn next_job(shared: &Shared, worker_index: usize) -> Option<(Tier, PreviewJob)> {
+    let takes_video = worker_index < shared.video_workers;
     let mut q = shared.queues.lock().unwrap();
     loop {
         if q.stop {
             return None;
         }
-        if !q.paused {
-            if let Some(j) = q.picks.pop_front() {
-                return Some((Tier::Picks, j));
-            }
-            if let Some(j) = q.rest.pop_front() {
-                return Some((Tier::Rest, j));
-            }
+        if !q.paused
+            && let Some(found) = take_job(&mut q, takes_video)
+        {
+            #[cfg(test)]
+            shared
+                .taken
+                .lock()
+                .unwrap()
+                .push((worker_index, found.1.entry.kind));
+            return Some(found);
         }
         q = shared.ready.wait(q).unwrap();
     }
+}
+
+fn take_job(q: &mut Queues, takes_video: bool) -> Option<(Tier, PreviewJob)> {
+    if takes_video {
+        if let Some(j) = q.picks.pop_front() {
+            return Some((Tier::Picks, j));
+        }
+        return q.rest.pop_front().map(|j| (Tier::Rest, j));
+    }
+    let not_video = |j: &PreviewJob| j.entry.kind != FileKind::Video;
+    if let Some(i) = q.picks.iter().position(not_video) {
+        return q.picks.remove(i).map(|j| (Tier::Picks, j));
+    }
+    let i = q.rest.iter().position(not_video)?;
+    q.rest.remove(i).map(|j| (Tier::Rest, j))
 }
 
 fn finish_pick(shared: &Shared) {
@@ -239,7 +291,13 @@ fn finish_pick(shared: &Shared) {
 
 static CACHE_UNAVAILABLE_LOGGED: Once = Once::new();
 
-fn worker(shared: Arc<Shared>, cache_dir: PathBuf, tx: Sender<PreviewMsg>, wake: Wake) {
+fn worker(
+    shared: Arc<Shared>,
+    index: usize,
+    cache_dir: PathBuf,
+    tx: Sender<PreviewMsg>,
+    wake: Wake,
+) {
     let mut cache = match Cache::open(&cache_dir) {
         Ok(c) => Some(c),
         Err(e) => {
@@ -251,7 +309,7 @@ fn worker(shared: Arc<Shared>, cache_dir: PathBuf, tx: Sender<PreviewMsg>, wake:
             None
         }
     };
-    while let Some((tier, job)) = next_job(&shared) {
+    while let Some((tier, job)) = next_job(&shared, index) {
         // AssertUnwindSafe is acceptable: the only panic sources are the file read and the
         // image decoder, which run outside any SQLite transaction, and rusqlite rolls back an
         // open transaction on drop. Even so, the connection is reopened after a panic below.
@@ -591,6 +649,86 @@ mod tests {
             ErrorKind::TimedOut,
             "ffmpeg timed out"
         ))));
+    }
+
+    /// A job for a video that does not exist: it fails fast on the metadata check.
+    fn fake_video(root: &std::path::Path, rel: &str) -> PreviewJob {
+        PreviewJob {
+            serial: 0xF00D_CAFE,
+            root: root.to_path_buf(),
+            entry: FileEntry {
+                rel_path: PathBuf::from(rel),
+                size: 1,
+                modified: std::time::SystemTime::UNIX_EPOCH,
+                kind: FileKind::Video,
+            },
+        }
+    }
+
+    #[test]
+    fn workers_beyond_the_video_threshold_never_take_video_jobs() {
+        let drive = tempfile::tempdir().unwrap();
+        let cache_dir = tempfile::tempdir().unwrap();
+        std::fs::write(drive.path().join("p.jpg"), jpg_bytes(400, 300)).unwrap();
+        std::fs::write(drive.path().join("q.jpg"), jpg_bytes(400, 300)).unwrap();
+        let (tx, rx) = mpsc::channel();
+        let wake: Wake = Arc::new(|| {});
+        // Two workers; only worker 0 may run ffmpeg.
+        let pipe =
+            Pipeline::start_with_video_workers(cache_dir.path().to_path_buf(), 2, 1, tx, wake);
+        pipe.pause_for_test();
+        pipe.submit(
+            Tier::Picks,
+            vec![
+                fake_video(drive.path(), "v0.mp4"),
+                job(drive.path(), "p.jpg", FileKind::Photo),
+                fake_video(drive.path(), "v1.mp4"),
+            ],
+        );
+        pipe.submit(
+            Tier::Rest,
+            vec![
+                fake_video(drive.path(), "v2.mp4"),
+                job(drive.path(), "q.jpg", FileKind::Photo),
+            ],
+        );
+        pipe.resume_for_test();
+        let msgs = collect(&rx, 5);
+        assert_eq!(msgs.len(), 5, "every job finished, videos included");
+        let taken = pipe.taken_for_test();
+        pipe.shutdown();
+        assert_eq!(taken.len(), 5);
+        assert!(
+            taken
+                .iter()
+                .all(|&(w, kind)| w == 0 || kind != FileKind::Video),
+            "worker 1 took a video job: {taken:?}"
+        );
+        let videos = taken.iter().filter(|(_, k)| *k == FileKind::Video).count();
+        assert_eq!(videos, 3);
+    }
+
+    #[test]
+    fn a_non_video_worker_skips_a_queued_video_for_the_photo_behind_it() {
+        let mut q = Queues {
+            picks: VecDeque::new(),
+            rest: VecDeque::new(),
+            picks_submitted: 0,
+            picks_done: 0,
+            picks_started: None,
+            paused: false,
+            stop: false,
+        };
+        let drive = tempfile::tempdir().unwrap();
+        std::fs::write(drive.path().join("p.jpg"), b"x").unwrap();
+        q.picks.push_back(fake_video(drive.path(), "v.mp4"));
+        q.picks
+            .push_back(job(drive.path(), "p.jpg", FileKind::Photo));
+        let (tier, j) = take_job(&mut q, false).unwrap();
+        assert_eq!((tier, j.entry.kind), (Tier::Picks, FileKind::Photo));
+        assert!(take_job(&mut q, false).is_none(), "only a video is left");
+        let (_, j) = take_job(&mut q, true).unwrap();
+        assert_eq!(j.entry.kind, FileKind::Video);
     }
 
     #[test]

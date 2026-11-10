@@ -63,7 +63,7 @@ fn drive_card(d: &DriveView) -> El {
         .child(el().grow(frac.max(0.01)).h(8.0).radius(2.0).fill(p.text2))
         .child(el().grow((1.0 - frac).max(0.0)));
     col()
-        .key(format!("drive-{}", d.drive.letter))
+        .key(format!("drive-{:08X}", d.drive.serial))
         .padding(12.0)
         .gap(10.0)
         .radius(RADIUS_CARD)

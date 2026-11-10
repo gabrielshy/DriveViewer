@@ -37,6 +37,12 @@ pub fn scan_in_background(
                 scan(&root, &mut |p| send(ScanMsg::Progress(p)))
             }));
             match result {
+                // The walker skips folders it cannot read, so a drive yanked mid-scan would
+                // otherwise end in a partial `Done`. Check the root is still there first.
+                Ok(Ok(_)) if std::fs::metadata(&root).is_err() => send(ScanMsg::Failed(format!(
+                    "{}: drive went away during the scan",
+                    root.display()
+                ))),
                 Ok(Ok(tree)) => send(ScanMsg::Done(tree)),
                 Ok(Err(e)) => send(ScanMsg::Failed(format!("{}: {e}", root.display()))),
                 Err(_) => send(ScanMsg::Failed(format!(
@@ -95,6 +101,44 @@ mod tests {
         let msgs: Vec<ScanMsg> = rx.try_iter().collect();
         assert_eq!(msgs.len(), 1);
         assert!(matches!(msgs[0], ScanMsg::Failed(_)));
+    }
+
+    #[test]
+    fn worker_reports_failed_when_the_root_vanishes_mid_scan() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("drive");
+        fs::create_dir_all(root.join("A/2026.01.31 Meet")).unwrap();
+        fs::write(root.join("A/2026.01.31 Meet/a.jpg"), b"x").unwrap();
+        fs::create_dir_all(root.join("B/2026.02.01 Trip")).unwrap();
+        fs::write(root.join("B/2026.02.01 Trip/b.jpg"), b"x").unwrap();
+
+        // The wake runs after each send, on the scan thread, inside the progress callback.
+        // On bucket A's done event it removes bucket B and the root, as a yank would.
+        let (tx, rx) = mpsc::channel();
+        let (seen_tx, seen_rx) = mpsc::channel::<()>();
+        let doomed = root.clone();
+        let armed = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let wake: Wake = Arc::new(move || {
+            if armed.swap(false, Ordering::SeqCst) {
+                fs::remove_dir_all(&doomed).expect("delete the root mid-scan");
+                let _ = seen_tx.send(());
+            }
+        });
+        scan_in_background(root.clone(), tx, wake)
+            .expect("spawn")
+            .join()
+            .unwrap();
+        assert!(seen_rx.try_recv().is_ok(), "the root was deleted mid-scan");
+        assert!(!root.exists());
+        let msgs: Vec<ScanMsg> = rx.try_iter().collect();
+        assert!(matches!(
+            &msgs[0],
+            ScanMsg::Progress(Progress { bucket_done: Some(b), .. }) if b == "A"
+        ));
+        let Some(ScanMsg::Failed(e)) = msgs.last() else {
+            panic!("last message is Failed, not a partial Done: {msgs:?}")
+        };
+        assert!(e.contains("went away"), "{e}");
     }
 
     #[test]

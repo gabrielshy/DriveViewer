@@ -32,7 +32,7 @@ fn the_shell_has_a_title_band_a_rail_and_content() {
 #[test]
 fn the_rail_names_the_drive_and_its_capacity() {
     let rt = runtime();
-    assert!(rt.find("drive-F").is_some());
+    assert!(rt.find("drive-F00DCAFE").is_some());
     assert!(text_present(&rt, "Studio SSD"));
     assert!(text_present(&rt, "1.27 TB used"));
     assert!(text_present(&rt, "2.43 TB free"));

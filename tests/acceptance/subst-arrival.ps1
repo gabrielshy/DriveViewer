@@ -71,15 +71,22 @@ $wall = $sw.Elapsed.TotalSeconds
 $log = if (Test-Path $err) { Get-Content $err } else { @() }
 Write-Host ''
 $log | Where-Object { $_ -like 'dv:*' } | Select-Object -First 12 | ForEach-Object { Write-Host $_ }
+$arrivalSecs = $null
 foreach ($l in $log) {
-    if ($l -match "^dv: drive arrived ${letter}: .* at unix ms (\d+)") {
-        Write-Host ("arrival to header: {0:N2} s after subst" -f (([int64]$Matches[1] - $arrivedAt) / 1000))
+    if ($null -eq $arrivalSecs -and $l -match "^dv: drive arrived ${letter}: .* at unix ms (\d+)") {
+        $arrivalSecs = ([int64]$Matches[1] - $arrivedAt) / 1000
+        Write-Host ("arrival to header: {0:N2} s after subst" -f $arrivalSecs)
     }
     if ($l -match "^dv: drive removed ${letter}: .* at unix ms (\d+)") {
         Write-Host ("removal to Disconnected: {0:N2} s after subst /D" -f (([int64]$Matches[1] - $removedAt) / 1000))
     }
 }
 Write-Host ("wall time: {0:N1} s" -f $wall)
+
+$panics = $log | Where-Object { $_ -match 'panicked' }
+if ($panics) { Fail ("stderr reports a panic: " + ($panics | Select-Object -First 1)) }
+if ($null -eq $arrivalSecs) { Fail "no 'dv: drive arrived ${letter}:' line in $err" }
+if ($arrivalSecs -ge 2.5) { Fail ("arrival to header took {0:N2} s; the limit is 2.5 s" -f $arrivalSecs) }
 
 if (-not (Test-Path $json)) { Fail "no tree at $json" }
 $elements = (Get-Content $json -Raw | ConvertFrom-Json).elements
@@ -97,6 +104,12 @@ Write-Host "found $qHead for ${letter}:"
 $disc = $elements | Where-Object { $_.text -eq 'Disconnected' -and (HeadOf $_) -eq $qHead }
 if (-not $disc) { Fail "no 'Disconnected' text in $qHead after the removal" }
 Write-Host "$qHead shows Disconnected"
+
+# The last good tree stays on screen after removal: the drive's shelf keeps its element.
+$serial = $qHead.Substring('drive-head-'.Length)
+$shelf = $elements | Where-Object { $_.path -match "/shelf-$serial-Trip(/|$)" } | Select-Object -First 1
+if (-not $shelf) { Fail "no shelf-$serial-Trip element after the removal" }
+Write-Host "shelf-$serial-Trip still shown after removal"
 
 if (Test-Path 'F:\') {
     $f = $elements | Where-Object { $_.text -eq 'F:' -and (HeadOf $_) } | Select-Object -First 1

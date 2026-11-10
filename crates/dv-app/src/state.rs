@@ -140,14 +140,14 @@ pub fn setup(s: &mut State, wake: Waker) {
 /// relay thread tags each message with the serial for the shared channel; the scanner stays
 /// generic. Without `setup`'s channel and waker (tests) it only leaves the drive `Scanning`.
 fn start_scan(s: &mut State, serial: u32, root: PathBuf) {
-    let Some(generation) = s
-        .drives
-        .iter_mut()
-        .find(|d| d.drive.serial == serial)
-        .map(|v| {
-            v.scan_gen = v.scan_gen.wrapping_add(1);
-            v.scan_gen
-        })
+    let Some((generation, letter)) =
+        s.drives
+            .iter_mut()
+            .find(|d| d.drive.serial == serial)
+            .map(|v| {
+                v.scan_gen = v.scan_gen.wrapping_add(1);
+                (v.scan_gen, v.drive.letter)
+            })
     else {
         return;
     };
@@ -159,14 +159,21 @@ fn start_scan(s: &mut State, serial: u32, root: PathBuf) {
         Ok(_) => {
             // Wake again after forwarding: the scanner's own wake can fire before the relay has
             // put the message on the shared channel, and a poll that finds it empty sleeps on.
-            std::thread::spawn(move || {
-                for msg in drx {
-                    if tx.send((serial, generation, msg)).is_err() {
-                        break;
+            let relay = std::thread::Builder::new()
+                .name(format!("dv-scan-relay-{letter}"))
+                .spawn(move || {
+                    for msg in drx {
+                        if tx.send((serial, generation, msg)).is_err() {
+                            break;
+                        }
+                        (*wake)();
                     }
-                    (*wake)();
-                }
-            });
+                });
+            if let Err(e) = relay
+                && let Some(v) = s.drives.iter_mut().find(|d| d.drive.serial == serial)
+            {
+                v.status = ScanStatus::Failed(format!("could not start scan relay: {e}"));
+            }
         }
         Err(e) => {
             if let Some(v) = s.drives.iter_mut().find(|d| d.drive.serial == serial) {
@@ -176,9 +183,6 @@ fn start_scan(s: &mut State, serial: u32, root: PathBuf) {
     }
 }
 
-/// A drive arrived or was removed. Removal keeps the last good tree, picks and tiles on screen
-/// and drops the drive's queued preview jobs; arrival of a known serial rescans it in place.
-/// True when state changed.
 /// `DV_TIMING` only: wall-clock Unix ms, so an outside script can time arrival and removal.
 fn log_drive_event(what: &str, letter: char, serial: u32) {
     if std::env::var_os("DV_TIMING").is_some() {
@@ -190,11 +194,14 @@ fn log_drive_event(what: &str, letter: char, serial: u32) {
     }
 }
 
+/// A drive arrived or was removed. Removal keeps the last good tree, picks and tiles on screen
+/// and drops the drive's queued preview jobs; arrival of a known serial rescans it in place.
+/// True when state changed.
 pub fn apply_drive(s: &mut State, e: DriveEvent) -> bool {
     match e {
         DriveEvent::Arrived(d) => {
             let serial = d.serial;
-            log_drive_event("arrived", d.letter, serial);
+            let letter = d.letter;
             let root = d.root();
             if let Some(v) = s.drives.iter_mut().find(|v| v.drive.serial == serial) {
                 if v.status != ScanStatus::Disconnected {
@@ -212,6 +219,7 @@ pub fn apply_drive(s: &mut State, e: DriveEvent) -> bool {
                     scan_gen: 0,
                 });
             }
+            log_drive_event("arrived", letter, serial);
             s.picks.retain(|(ser, _), _| *ser != serial);
             s.thumbs.retain(|(ser, _), _| *ser != serial);
             start_scan(s, serial, root);
@@ -221,10 +229,10 @@ pub fn apply_drive(s: &mut State, e: DriveEvent) -> bool {
             let Some(v) = s.drives.iter_mut().find(|v| v.drive.serial == serial) else {
                 return false;
             };
-            log_drive_event("removed", v.drive.letter, serial);
             if v.status == ScanStatus::Disconnected {
                 return false;
             }
+            log_drive_event("removed", v.drive.letter, serial);
             v.status = ScanStatus::Disconnected;
             if let Some(p) = s.pipeline.as_ref() {
                 p.cancel(serial);
