@@ -56,3 +56,12 @@ Design consequences for the M2 plan:
 - Consider a bounded channel for preview messages when the window is hidden and nothing drains.
 - Rest tier order is bucket order then date; sort all Rest jobs by project date if "newest first across the drive" is wanted.
 - Picks exclude videos; revisit when MP4 first frames land. Spec 8's `log.txt` for worker panics is still stderr only.
+
+## From the Milestone 2b video review (2026-11-09)
+- Sony a7 IV clips are 4K H.264 High 4:2:2 10-bit; Windows Media Foundation cannot decode them, so the Shell thumbnail path only serves 8-bit clips. Every real clip goes through ffmpeg.
+- Remember per process that the Shell failed for an extension and skip straight to ffmpeg (saves about 0.6 s per clip on this drive); gate on ffmpeg being present.
+- Drop the second `GetImage` call without THUMBNAILONLY (it only ever returns an icon).
+- `encode_rgb` ignores the requested size; `shell_thumbnail(path, px)` should honour `px`.
+- Optional: ffmpeg `-f rawvideo -pix_fmt rgb24` into `encode_rgb` to skip the MJPEG round trip.
+- The real-drive MP4 test should skip rather than panic when the folder has no MP4.
+- Milestone 6: when ffmpeg appears later, previously `NoDecoder` videos are simply retried on the next plan (not cached), so no migration is needed.
