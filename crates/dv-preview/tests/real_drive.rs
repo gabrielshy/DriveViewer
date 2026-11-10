@@ -146,4 +146,11 @@ fn real_mp4_gets_a_thumbnail() {
         "shell or ffmpeg produced a usable frame"
     );
     assert_eq!(&t.jpeg[..2], &[0xFF, 0xD8]);
+    // A real frame: the JPEG decodes at the stated size and is not all letterbox black.
+    let img = image::load_from_memory(&t.jpeg).unwrap().to_rgb8();
+    assert_eq!((img.width(), img.height()), (t.width, t.height));
+    assert!(
+        img.pixels().any(|p| p.0.iter().any(|&c| c > 8)),
+        "the frame is all black"
+    );
 }

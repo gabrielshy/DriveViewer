@@ -318,16 +318,17 @@ pub fn plan_previews(s: &mut State, serial: u32) {
     for rel in pending {
         s.thumbs.entry((serial, rel)).or_insert(ThumbState::Pending);
     }
+    // Photos first: a video pick can take seconds through ffmpeg, a photo milliseconds.
+    // The sort is stable, so each group keeps its project order.
+    pick_jobs.sort_by_key(|j| j.entry.kind == FileKind::Video);
     if std::env::var_os("DV_TIMING").is_some() {
-        let raw = pick_jobs
-            .iter()
-            .filter(|j| j.entry.kind == FileKind::Raw)
-            .count();
+        let count = |k: FileKind| pick_jobs.iter().filter(|j| j.entry.kind == k).count();
         eprintln!(
-            "dv: picks planned: {} files ({} raw, {} photo), {} workers",
+            "dv: picks planned: {} files ({} raw, {} photo, {} video), {} workers",
             pick_jobs.len(),
-            raw,
-            pick_jobs.len() - raw,
+            count(FileKind::Raw),
+            count(FileKind::Photo),
+            count(FileKind::Video),
             preview_workers()
         );
     }
@@ -739,6 +740,76 @@ mod tests {
         assert!(
             s.preview_order[6..].iter().all(|p| !pick_set.contains(p)),
             "no pick may resolve after the rest tier starts"
+        );
+    }
+
+    #[test]
+    fn plan_previews_submits_photo_picks_before_video_picks() {
+        let mut s = State::default();
+        let dir = tempfile::tempdir().unwrap();
+        let (ptx, prx) = mpsc::channel();
+        s.prx = Some(prx);
+        let pipe = Pipeline::start(dir.path().to_path_buf(), 1, ptx, Arc::new(|| {}));
+        pipe.pause_for_test();
+        s.pipeline = Some(pipe);
+        // Six files alternating photo and video: all six are picked.
+        let files: Vec<FileEntry> = (0..6)
+            .map(|i| FileEntry {
+                rel_path: PathBuf::from(format!(
+                    "Trip\\Day\\f{i:02}.{}",
+                    if i % 2 == 0 { "JPG" } else { "MP4" }
+                )),
+                size: 1,
+                modified: std::time::UNIX_EPOCH + std::time::Duration::from_secs(i),
+                kind: if i % 2 == 0 {
+                    FileKind::Photo
+                } else {
+                    FileKind::Video
+                },
+            })
+            .collect();
+        s.drives.push(DriveView {
+            drive: Drive {
+                letter: 'F',
+                label: "SSD".into(),
+                serial: 9,
+                filesystem: "exFAT".into(),
+                total_bytes: 10,
+                free_bytes: 5,
+                removable: false,
+            },
+            tree: Some(Tree {
+                root: PathBuf::from("F:\\"),
+                buckets: vec![Bucket {
+                    name: "Trip".into(),
+                    path: PathBuf::from("F:\\Trip"),
+                    projects: vec![Project {
+                        name: "Day".into(),
+                        path: PathBuf::from("F:\\Trip\\Day"),
+                        date: None,
+                        stats: Stats::default(),
+                        files,
+                    }],
+                    loose: Stats::default(),
+                }],
+                loose: Stats::default(),
+            }),
+            progress: Progress::default(),
+            status: ScanStatus::Done,
+            scan_gen: 0,
+        });
+        plan_previews(&mut s, 9);
+        let kinds = s.pipeline.as_ref().unwrap().queued_pick_kinds();
+        assert_eq!(
+            kinds,
+            vec![
+                FileKind::Photo,
+                FileKind::Photo,
+                FileKind::Photo,
+                FileKind::Video,
+                FileKind::Video,
+                FileKind::Video,
+            ]
         );
     }
 

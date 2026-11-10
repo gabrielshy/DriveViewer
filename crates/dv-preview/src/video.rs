@@ -2,15 +2,18 @@
 //! thumbnail cache the system already has), then a frame grabbed by ffmpeg, then give up.
 //! The Shell path uses COM, so it must only run on preview worker threads, never the UI thread.
 
+use std::io::{ErrorKind, Read};
 use std::path::Path;
 use std::process::{Command, Stdio};
-use std::time::Instant;
+use std::sync::{Condvar, Mutex};
+use std::time::{Duration, Instant};
 
 use crate::PreviewError;
 use crate::thumb::{self, Thumb};
 
 /// A thumbnail for the video at `path`, `long_edge` on its longer side at most. Tries the
-/// Windows Shell, then ffmpeg; `Unsupported("video")` if neither is available.
+/// Windows Shell, then ffmpeg; `NoDecoder("video")` if the Shell gives no frame and there
+/// is no ffmpeg on the PATH.
 pub fn thumbnail(path: &Path, long_edge: u32) -> Result<Thumb, PreviewError> {
     // A vanished file or a yanked drive is an IO error, not a verdict on the file.
     std::fs::metadata(path)?;
@@ -36,7 +39,7 @@ pub fn thumbnail(path: &Path, long_edge: u32) -> Result<Thumb, PreviewError> {
             log_path(path, "ffmpeg", started);
             Ok(t)
         }
-        Err(PreviewError::Unsupported(_)) => Err(PreviewError::Unsupported("video")),
+        Err(PreviewError::NoDecoder(_)) => Err(PreviewError::NoDecoder("video")),
         Err(e) => Err(e),
     }
 }
@@ -55,7 +58,7 @@ fn log_path(path: &Path, via: &str, started: Instant) {
     }
 }
 
-/// One frame about a second in, from ffmpeg on the PATH. `Unsupported("ffmpeg")` if there is
+/// One frame about a second in, from ffmpeg on the PATH. `NoDecoder("ffmpeg")` if there is
 /// no ffmpeg to run.
 pub(crate) fn ffmpeg_frame(path: &Path, px: u32) -> Result<Thumb, PreviewError> {
     ffmpeg_frame_with("ffmpeg", path, px)
@@ -70,9 +73,56 @@ pub(crate) fn ffmpeg_frame_with(
     let jpeg = match run_ffmpeg(program, path, px, Some("1"))? {
         Some(j) => j,
         None => run_ffmpeg(program, path, px, None)?
-            .ok_or_else(|| PreviewError::BadJpeg("ffmpeg produced no frame".into()))?,
+            .ok_or_else(|| PreviewError::Decode("ffmpeg produced no frame".into()))?,
     };
     thumb::make(&jpeg, px)
+}
+
+/// How long one ffmpeg run may take before it is killed. A timeout is an IO error, so it is
+/// never cached as a verdict on the file.
+pub(crate) const FFMPEG_TIMEOUT: Duration = Duration::from_secs(15);
+/// How often a running ffmpeg is checked for exit.
+const FFMPEG_POLL: Duration = Duration::from_millis(50);
+/// At most this many ffmpeg processes run at once, across every preview worker.
+pub(crate) const MAX_FFMPEG: usize = 4;
+
+/// A tiny counting semaphore over the running ffmpeg processes. Callers hold no cache locks
+/// while they wait on it.
+static FFMPEG_RUNNING: Mutex<usize> = Mutex::new(0);
+static FFMPEG_FREED: Condvar = Condvar::new();
+
+/// One of the `MAX_FFMPEG` slots, given back on drop.
+struct FfmpegSlot;
+
+impl FfmpegSlot {
+    fn acquire() -> FfmpegSlot {
+        let mut n = FFMPEG_RUNNING.lock().unwrap_or_else(|e| e.into_inner());
+        while *n >= MAX_FFMPEG {
+            n = FFMPEG_FREED.wait(n).unwrap_or_else(|e| e.into_inner());
+        }
+        *n += 1;
+        FfmpegSlot
+    }
+}
+
+impl Drop for FfmpegSlot {
+    fn drop(&mut self) {
+        let mut n = FFMPEG_RUNNING.lock().unwrap_or_else(|e| e.into_inner());
+        *n -= 1;
+        drop(n);
+        FFMPEG_FREED.notify_one();
+    }
+}
+
+/// Reads a child pipe to the end on its own thread, so a full pipe never blocks the child.
+fn drain<R: Read + Send + 'static>(pipe: Option<R>) -> std::thread::JoinHandle<Vec<u8>> {
+    std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut p) = pipe {
+            let _ = p.read_to_end(&mut buf);
+        }
+        buf
+    })
 }
 
 /// `Ok(None)` when ffmpeg ran cleanly but wrote no frame.
@@ -83,16 +133,22 @@ fn run_ffmpeg(
     seek: Option<&str>,
 ) -> Result<Option<Vec<u8>>, PreviewError> {
     let mut cmd = Command::new(program);
-    cmd.args(["-nostdin", "-v", "error"]);
+    cmd.args(["-nostdin", "-v", "error", "-threads", "2"]);
     if let Some(s) = seek {
         cmd.args(["-ss", s]);
     }
+    // Decode keyframes only and stop at the keyframe before the seek point: one frame near
+    // the start is all a thumbnail needs, and it skips decoding the GOP up to the exact time.
+    cmd.args(["-skip_frame", "nokey", "-noaccurate_seek"]);
     cmd.arg("-i")
         .arg(path)
         .args(["-frames:v", "1", "-vf"])
         .arg(format!(
             "scale={px}:{px}:force_original_aspect_ratio=decrease"
         ))
+        // Pinned so a run that decodes no keyframe ends cleanly with no output (and the
+        // caller retries from the start) instead of failing to open the encoder at EOF.
+        .args(["-pix_fmt", "yuvj420p"])
         .args(["-q:v", "3", "-f", "image2pipe", "-vcodec", "mjpeg", "-"])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -103,19 +159,48 @@ fn run_ffmpeg(
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
-    let out = match cmd.output() {
-        Ok(o) => o,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            return Err(PreviewError::Unsupported("ffmpeg"));
+    let _slot = FfmpegSlot::acquire();
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            return Err(PreviewError::NoDecoder("ffmpeg"));
         }
         Err(e) => return Err(PreviewError::Io(e)),
     };
-    if !out.status.success() {
-        let msg = String::from_utf8_lossy(&out.stderr);
+    let stdout = drain(child.stdout.take());
+    let stderr = drain(child.stderr.take());
+    let started = Instant::now();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if started.elapsed() >= FFMPEG_TIMEOUT => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = stdout.join();
+                let _ = stderr.join();
+                return Err(PreviewError::Io(std::io::Error::new(
+                    ErrorKind::TimedOut,
+                    "ffmpeg timed out",
+                )));
+            }
+            Ok(None) => std::thread::sleep(FFMPEG_POLL),
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(PreviewError::Io(e));
+            }
+        }
+    };
+    let out = stdout.join().unwrap_or_default();
+    let err = stderr.join().unwrap_or_default();
+    if !status.success() {
+        // A yanked drive makes ffmpeg fail too; that is not a verdict on the file.
+        std::fs::metadata(path)?;
+        let msg = String::from_utf8_lossy(&err);
         let msg = msg.lines().next().unwrap_or("").trim();
-        return Err(PreviewError::BadJpeg(format!("ffmpeg failed: {msg}")));
+        return Err(PreviewError::Decode(format!("ffmpeg failed: {msg}")));
     }
-    Ok((!out.stdout.is_empty()).then_some(out.stdout))
+    Ok((!out.is_empty()).then_some(out))
 }
 
 /// A pixel this dark counts as letterbox black (shell thumbnails are re-encoded, so the bars
@@ -123,7 +208,8 @@ fn run_ffmpeg(
 const BLACK: u8 = 8;
 
 /// Strips rows and columns at the edges that are entirely black, so a letterboxed thumbnail
-/// fills its tile. An all-black image is returned whole.
+/// fills its tile. An all-black image is returned whole, and so is one whose crop would keep
+/// under half its width or height (a dark frame with a bright strip is not letterboxed).
 pub(crate) fn crop_black_borders(w: u32, h: u32, rgb: &[u8]) -> (u32, u32, Vec<u8>) {
     let (wu, hu) = (w as usize, h as usize);
     let dark = |x: usize, y: usize| {
@@ -139,6 +225,9 @@ pub(crate) fn crop_black_borders(w: u32, h: u32, rgb: &[u8]) -> (u32, u32, Vec<u
     let left = (0..wu).find(|&x| !col_black(x)).unwrap_or(0);
     let right = (0..wu).rev().find(|&x| !col_black(x)).unwrap_or(left);
     let (cw, ch) = (right - left + 1, bottom - top + 1);
+    if cw * 2 < wu || ch * 2 < hu {
+        return (w, h, rgb.to_vec());
+    }
     let mut out = Vec::with_capacity(cw * ch * 3);
     for y in top..=bottom {
         let start = (y * wu + left) * 3;
@@ -352,9 +441,44 @@ mod tests {
     }
 
     #[test]
-    fn ffmpeg_frame_reports_unsupported_when_the_program_is_missing() {
+    fn crop_black_borders_keeps_a_dark_frame_with_one_bright_row() {
+        let (w, h) = (8u32, 8u32);
+        let mut rgb = vec![0u8; (w * h * 3) as usize];
+        let row = 3usize;
+        for x in 0..w as usize {
+            let i = (row * w as usize + x) * 3;
+            rgb[i..i + 3].copy_from_slice(&[255, 255, 255]);
+        }
+        let (cw, ch, out) = crop_black_borders(w, h, &rgb);
+        assert_eq!((cw, ch), (8, 8));
+        assert_eq!(out, rgb);
+    }
+
+    #[test]
+    fn ffmpeg_frame_reports_no_decoder_when_the_program_is_missing() {
         let r = ffmpeg_frame_with("definitely-not-a-program-dv", Path::new("nope.mp4"), 512);
-        assert!(matches!(r, Err(PreviewError::Unsupported(_))), "{r:?}");
+        assert!(matches!(r, Err(PreviewError::NoDecoder("ffmpeg"))), "{r:?}");
+    }
+
+    #[test]
+    fn ffmpeg_failing_on_a_present_file_is_a_decode_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let junk = dir.path().join("junk.mp4");
+        std::fs::write(&junk, b"not a video at all").unwrap();
+        match ffmpeg_frame(&junk, 512) {
+            Err(PreviewError::NoDecoder(_)) => eprintln!("skipping: ffmpeg not available"),
+            r => assert!(matches!(r, Err(PreviewError::Decode(_))), "{r:?}"),
+        }
+    }
+
+    #[test]
+    fn ffmpeg_failing_on_a_vanished_file_is_an_io_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let gone = dir.path().join("gone.mp4");
+        match run_ffmpeg("ffmpeg", &gone, 512, None) {
+            Err(PreviewError::NoDecoder(_)) => eprintln!("skipping: ffmpeg not available"),
+            r => assert!(matches!(r, Err(PreviewError::Io(_))), "{r:?}"),
+        }
     }
 
     #[test]

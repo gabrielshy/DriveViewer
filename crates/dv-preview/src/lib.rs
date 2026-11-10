@@ -13,6 +13,11 @@ pub enum PreviewError {
     NoEmbeddedJpeg,
     BadJpeg(String),
     Unsupported(&'static str),
+    /// A decoder this file needs is not installed (no Shell frame and no ffmpeg). Not a
+    /// verdict on the file: installing the decoder fixes it.
+    NoDecoder(&'static str),
+    /// A decoder ran and could not read the file.
+    Decode(String),
 }
 
 impl fmt::Display for PreviewError {
@@ -23,6 +28,8 @@ impl fmt::Display for PreviewError {
             PreviewError::NoEmbeddedJpeg => write!(f, "no embedded JPEG preview"),
             PreviewError::BadJpeg(s) => write!(f, "bad JPEG: {s}"),
             PreviewError::Unsupported(what) => write!(f, "unsupported: {what}"),
+            PreviewError::NoDecoder(what) => write!(f, "no decoder: {what}"),
+            PreviewError::Decode(s) => write!(f, "decode failed: {s}"),
         }
     }
 }
@@ -73,6 +80,18 @@ mod tests {
     use super::*;
     use image::codecs::jpeg::JpegEncoder;
     use image::{DynamicImage, ImageBuffer, Rgb};
+
+    #[test]
+    fn new_error_variants_display() {
+        assert_eq!(
+            PreviewError::NoDecoder("video").to_string(),
+            "no decoder: video"
+        );
+        assert_eq!(
+            PreviewError::Decode("ffmpeg failed: x".into()).to_string(),
+            "decode failed: ffmpeg failed: x"
+        );
+    }
 
     #[test]
     fn a_portrait_arw_becomes_an_upright_thumb_via_the_ifd0_orientation() {

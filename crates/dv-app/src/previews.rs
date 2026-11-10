@@ -171,8 +171,15 @@ impl Pipeline {
         }
     }
 
+    /// Test-only: the kinds of the queued picks, in the order workers will take them.
     #[cfg(test)]
-    fn pause_for_test(&self) {
+    pub(crate) fn queued_pick_kinds(&self) -> Vec<FileKind> {
+        let q = self.shared.queues.lock().unwrap();
+        q.picks.iter().map(|j| j.entry.kind).collect()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pause_for_test(&self) {
         self.shared.queues.lock().unwrap().paused = true;
     }
 
@@ -332,18 +339,27 @@ fn make_tile(
         }
         Err(e) => {
             let msg = e.to_string();
-            let about_the_file = matches!(
-                e,
-                PreviewError::NotTiff
-                    | PreviewError::NoEmbeddedJpeg
-                    | PreviewError::BadJpeg(_)
-                    | PreviewError::Unsupported(_)
-            );
-            if about_the_file && let Some(c) = cache {
+            if is_about_the_file(&e)
+                && let Some(c) = cache
+            {
                 let _ = c.record_failed(&key, &msg);
             }
             Err(msg)
         }
+    }
+}
+
+/// True when `e` is a verdict on the file itself, worth remembering as failed. An IO error
+/// (a yanked drive, a vanished file, an ffmpeg timeout) or a missing decoder is not: the next
+/// run, or an installed ffmpeg, may well succeed.
+fn is_about_the_file(e: &PreviewError) -> bool {
+    match e {
+        PreviewError::NotTiff
+        | PreviewError::NoEmbeddedJpeg
+        | PreviewError::BadJpeg(_)
+        | PreviewError::Unsupported(_)
+        | PreviewError::Decode(_) => true,
+        PreviewError::Io(_) | PreviewError::NoDecoder(_) => false,
     }
 }
 
@@ -560,6 +576,21 @@ mod tests {
             (0, 0),
             "an IO error must not poison the cache"
         );
+    }
+
+    #[test]
+    fn only_verdicts_on_the_file_are_about_the_file() {
+        use std::io::{Error, ErrorKind};
+        assert!(is_about_the_file(&PreviewError::NotTiff));
+        assert!(is_about_the_file(&PreviewError::NoEmbeddedJpeg));
+        assert!(is_about_the_file(&PreviewError::BadJpeg("x".into())));
+        assert!(is_about_the_file(&PreviewError::Unsupported("x")));
+        assert!(is_about_the_file(&PreviewError::Decode("x".into())));
+        assert!(!is_about_the_file(&PreviewError::NoDecoder("video")));
+        assert!(!is_about_the_file(&PreviewError::Io(Error::new(
+            ErrorKind::TimedOut,
+            "ffmpeg timed out"
+        ))));
     }
 
     #[test]
