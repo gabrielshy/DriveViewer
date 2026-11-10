@@ -89,6 +89,8 @@ pub struct State {
     images: Option<ImageCache>,
     /// When `plan_previews` last ran, for the `DV_TIMING` video pick line.
     picks_planned_at: Option<Instant>,
+    /// `DV_TIMING` only: when `open_project` last ran, until its first Demand tile lands.
+    project_opened_at: Option<Instant>,
     /// Test-only: every preview result in arrival order, planned or not.
     #[cfg(test)]
     pub(crate) preview_order: Vec<PathBuf>,
@@ -358,6 +360,11 @@ pub fn plan_previews(s: &mut State, serial: u32) {
                 });
                 pending.push(f.rel_path.clone());
             }
+            log_picks(
+                &bucket.name,
+                &project.name,
+                picked.iter().map(|f| &f.rel_path),
+            );
             picks_by_project.push((
                 (serial, project.path.clone()),
                 picked
@@ -402,6 +409,15 @@ pub fn plan_previews(s: &mut State, serial: u32) {
     if let Some(p) = s.pipeline.as_ref() {
         p.submit(Tier::Picks, pick_jobs);
         p.submit(Tier::Rest, rest_jobs);
+    }
+}
+
+/// `DV_TIMING` only: one project's ordered picks, so an outside script can check that starred
+/// files lead the contact sheet.
+fn log_picks<'a>(bucket: &str, name: &str, picks: impl Iterator<Item = &'a PathBuf>) {
+    if std::env::var_os("DV_TIMING").is_some() {
+        let list: Vec<String> = picks.map(|p| p.display().to_string()).collect();
+        eprintln!("dv: picks {bucket}/{name}: {}", list.join(", "));
     }
 }
 
@@ -502,17 +518,31 @@ fn replan_picks(s: &mut State, serial: u32, only: Option<&str>) -> bool {
     };
     let root = tree.root.clone();
     let mut updates: Vec<((u32, PathBuf), Vec<FileEntry>)> = Vec::new();
-    for project in tree.buckets.iter().flat_map(|b| &b.projects) {
+    for (bucket, project) in tree
+        .buckets
+        .iter()
+        .flat_map(|b| b.projects.iter().map(move |p| (b, p)))
+    {
         if let Some(k) = only
             && !project.files.iter().any(|f| path_key(&f.rel_path) == k)
         {
             continue;
         }
         let starred = starred_paths_for_project(s, serial, project);
-        let picked = contact_sheet_picks(&project.files, &starred, PICKS)
+        let picked: Vec<FileEntry> = contact_sheet_picks(&project.files, &starred, PICKS)
             .into_iter()
             .cloned()
             .collect();
+        let key = (serial, project.path.clone());
+        if s.picks.get(&key).is_none_or(|old| {
+            old.len() != picked.len() || old.iter().zip(&picked).any(|(a, b)| *a != b.rel_path)
+        }) {
+            log_picks(
+                &bucket.name,
+                &project.name,
+                picked.iter().map(|f| &f.rel_path),
+            );
+        }
         updates.push(((serial, project.path.clone()), picked));
         if only.is_some() {
             break;
@@ -593,6 +623,7 @@ pub fn open_project(s: &mut State, serial: u32, path: &Path) -> bool {
         );
     }
     let samples = info::pick_samples(&project.files);
+    let (p_bucket, p_name) = (bucket.name.clone(), project.name.clone());
     let model = ProjectModel {
         serial,
         path: path.to_path_buf(),
@@ -607,7 +638,15 @@ pub fn open_project(s: &mut State, serial: u32, path: &Path) -> bool {
         path: path.to_path_buf(),
     };
     s.project = Some(model);
-    request_tiles(s, serial, &root, &wanted);
+    let requested = request_tiles(s, serial, &root, &wanted);
+    if std::env::var_os("DV_TIMING").is_some() {
+        // Nothing requested (every tile already known): no first tile to wait for.
+        s.project_opened_at = (requested > 0).then(Instant::now);
+        eprintln!(
+            "dv: project opened {}/{} with {requested} demand tiles requested",
+            p_bucket, p_name
+        );
+    }
     if connected
         && let (Some(tx), Some(wake)) = (s.itx.clone(), s.wake.clone())
         && let Err(e) = info::spawn(serial, root, path.to_path_buf(), samples, tx, wake)
@@ -721,13 +760,13 @@ fn drive_root(s: &State, serial: u32) -> Option<PathBuf> {
 /// them for the `DEMAND_CAP` eviction. Files already Pending, Ready or Failed are left alone
 /// (the pipeline would skip a queued duplicate anyway). Nothing happens while the drive is
 /// disconnected.
-fn request_tiles(s: &mut State, serial: u32, root: &Path, files: &[FileEntry]) {
+fn request_tiles(s: &mut State, serial: u32, root: &Path, files: &[FileEntry]) -> usize {
     let connected = s
         .drives
         .iter()
         .any(|d| d.drive.serial == serial && d.status != ScanStatus::Disconnected);
     if !connected {
-        return;
+        return 0;
     }
     let mut jobs = Vec::new();
     for f in files {
@@ -746,11 +785,13 @@ fn request_tiles(s: &mut State, serial: u32, root: &Path, files: &[FileEntry]) {
     evict_demand(s);
     // Photos first, as for picks: a video can hold a worker for seconds.
     jobs.sort_by_key(|j| j.entry.kind == FileKind::Video);
+    let n = jobs.len();
     if !jobs.is_empty()
         && let Some(p) = s.pipeline.as_ref()
     {
         p.submit(Tier::Demand, jobs);
     }
+    n
 }
 
 /// Keys whose tiles are on screen or may be any moment, so `evict_demand` must keep them: every
@@ -853,6 +894,17 @@ fn apply_preview(s: &mut State, m: PreviewMsg) -> bool {
             "dv: video pick tile {} at {} ms",
             m.rel_path.display(),
             t0.elapsed().as_millis()
+        );
+    }
+    if m.tier == Tier::Demand
+        && m.result.is_ok()
+        && s.project.as_ref().is_some_and(|p| p.serial == m.serial)
+        && let Some(t0) = s.project_opened_at.take()
+    {
+        eprintln!(
+            "dv: first demand tile at {} ms ({})",
+            t0.elapsed().as_millis(),
+            m.rel_path.display()
         );
     }
     let key = (m.serial, m.rel_path);
