@@ -28,3 +28,31 @@ Design consequences for the M2 plan:
 - Parallel extraction with a small pool (4 to 8 threads) so USB latency overlaps; measure and tune on the real drive.
 - Cache on the laptop keyed by drive serial, relative path, size and mtime, so a known drive shows every preview on the first frame with zero drive reads.
 - Target to measure in M2 acceptance: on a cold first plug-in of the 4 TB drive, every shelf's six picks visible within 5 seconds; on a later plug-in, within the first frame.
+
+## Milestone 4 additions (from Francis, 2026-11-09)
+- Duplicate detection: tier 1 same size and name (instant, from the tree); tier 2 same size, different name, verified by BLAKE3 of first and last 1 MiB plus size, run on the worker pool after previews, stored in the cache. Optional full hash on demand.
+- Reclaim list on the Storage screen: groups by bytes recoverable, project copy vs dump copy marked, Open in Explorer per copy. The app never deletes.
+- Housekeeping flags: empty folders, orphan Sony sidecar XML/THM, loose files outside projects, projects with RAW but no edits.
+- Update the Storage artboard on the design canvas with a Reclaim panel when planning M4.
+
+## From the Milestone 2 final review (2026-11-09)
+
+### Milestone 3 (Project screen, stars)
+- Thumbnail memory: Rune keeps CPU-side mips alive while an `Image` handle lives (about 130 KB per 192 px tile). Hold `ThumbState::Ready` only for visible rows; fetch tiles on demand from the cache for the Project grid. Rest-tier results now carry no tile for this reason.
+- Cache API: `Lookup::Hit` should also return stored width and height so cards can lay out before decode; add a per-folder batch lookup (`rel_path LIKE prefix%`); hits can skip SQLite when the row is trusted.
+- Cache schema: `PRAGMA user_version` is now in place (version 2). Add `drives`, `stars`, EXIF columns per spec 6.4; implement spec 8's corruption handling (rename aside, start fresh) and the size cap with eviction.
+- Tile keys are `tile-{serial}-{project}-{i}`; include the bucket like the card key does.
+- Star matching is case-sensitive; normalize with the cache's `path_key` rule.
+- Progressive JPEGs: jpeg-decoder buffers full coefficient planes (about 6 bytes per pixel), so many concurrent progressive decodes would blow the memory target. Check `info().coding_process` and gate progressive decodes behind a small semaphore.
+- Cheap missing tests: an L8 grayscale JPEG through `decode_scaled`; a pipeline run with an unwritable cache dir; the panic-recovery branch; a real CMYK fixture.
+- `arw.rs`: `BufReader::seek` discards its buffer, so the "two small reads" are three; use `seek_relative` or read header and IFD together. Field type unchecked (Sony uses LONG).
+- `plan_previews` clones `root` per job; `Arc<Path>` on `PreviewJob` removes about 27k allocations on the UI thread.
+- Temp-file names in `dv-cache::store` are per process; add a thread-unique part and sweep `*.tmp-*` on open.
+- Log noise: one "could not cache" line per file is too many when the cache dir is unwritable; rate-limit.
+
+### Milestone 6 (background, drives come and go)
+- `Pipeline::cancel(serial)` to purge queued jobs for a yanked drive; drop stale `thumbs` and `picks` entries on re-plan.
+- Io errors during preview are no longer recorded as failed (fixed), so a re-plug simply retries.
+- Consider a bounded channel for preview messages when the window is hidden and nothing drains.
+- Rest tier order is bucket order then date; sort all Rest jobs by project date if "newest first across the drive" is wanted.
+- Picks exclude videos; revisit when MP4 first frames land. Spec 8's `log.txt` for worker panics is still stderr only.

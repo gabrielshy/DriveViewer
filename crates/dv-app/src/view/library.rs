@@ -34,7 +34,7 @@ pub fn library(s: &State) -> El {
                     );
                 }
                 for b in &tree.buckets {
-                    page = page.child(shelf(d.drive.serial, b));
+                    page = page.child(shelf(s, d.drive.serial, b));
                 }
             }
             (None, ScanStatus::Failed(e)) => {
@@ -60,7 +60,7 @@ pub fn library(s: &State) -> El {
     page
 }
 
-fn shelf(serial: u32, b: &Bucket) -> El {
+fn shelf(s: &State, serial: u32, b: &Bucket) -> El {
     let p = palette();
     let stats = b.stats();
     let meta = format!(
@@ -79,7 +79,7 @@ fn shelf(serial: u32, b: &Bucket) -> El {
     for chunk in b.projects.chunks(CARDS_PER_ROW) {
         let mut r = row().gap(GAP).w_full();
         for proj in chunk {
-            r = r.child(card(serial, &b.name, proj));
+            r = r.child(card(s, serial, &b.name, proj));
         }
         for _ in chunk.len()..CARDS_PER_ROW {
             r = r.child(el().grow(1.0).min_w(0.0));

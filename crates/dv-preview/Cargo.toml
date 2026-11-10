@@ -1,0 +1,13 @@
+[package]
+name = "dv-preview"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+image = { workspace = true }
+jpeg-decoder = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
+image = { workspace = true, features = ["png"] }

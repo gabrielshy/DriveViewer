@@ -1,7 +1,8 @@
 use dv_scan::Project;
-use rune::{El, col, el, row, text};
+use rune::{El, SurfaceFit, col, el, row, text};
 
 use crate::format;
+use crate::state::{State, ThumbState};
 use crate::theme::{self, RADIUS_CARD, palette};
 
 /// "2026.10.24 Dance Night" shows as "Dance Night"; a name without a date is unchanged.
@@ -22,20 +23,30 @@ pub fn display_name(p: &Project) -> String {
     }
 }
 
-pub fn card(serial: u32, bucket_name: &str, p: &Project) -> El {
+pub fn card(s: &State, serial: u32, bucket_name: &str, p: &Project) -> El {
     let pal = palette();
-    let s = &p.stats;
+    let st = &p.stats;
+    let picks = s.picks.get(&(serial, p.path.clone()));
 
-    // Six neutral tiles where the contact sheet's previews will go in Milestone 2.
+    // Six tile slots: a ready pick draws its thumbnail, a pending one keeps the
+    // alternating tones, and a failed or missing one falls back to the darker tone.
     let tile = |i: usize| {
-        el().grow(1.0)
-            .min_w(0.0)
-            .h(52.0)
-            .fill(if i.is_multiple_of(2) {
+        let key = format!("tile-{serial:08X}-{}-{i}", p.name);
+        let base = el().key(key).grow(1.0).min_w(0.0).h(52.0);
+        let Some(rel) = picks.and_then(|v| v.get(i)) else {
+            return base.fill(pal.tile_a);
+        };
+        match s.thumbs.get(&(serial, rel.clone())) {
+            Some(ThumbState::Ready(img)) => base
+                .fill(pal.tile_a)
+                .pixels_fit(img.pixels(), SurfaceFit::Fill),
+            Some(ThumbState::Pending) => base.fill(if i.is_multiple_of(2) {
                 pal.tile_a
             } else {
                 pal.tile_b
-            })
+            }),
+            _ => base.fill(pal.tile_a),
+        }
     };
     let tiles = col()
         .w_full()
@@ -59,29 +70,29 @@ pub fn card(serial: u32, bucket_name: &str, p: &Project) -> El {
         );
 
     let mut stats = row().gap(10.0);
-    if s.raws > 0 {
+    if st.raws > 0 {
         stats = stats.child(
-            text(format!("{} ARW", format::count(s.raws)))
+            text(format!("{} ARW", format::count(st.raws)))
                 .font(theme::MONO)
                 .color(pal.muted),
         );
     }
-    if s.photos > 0 {
+    if st.photos > 0 {
         stats = stats.child(
-            text(format!("{} JPG", format::count(s.photos)))
+            text(format!("{} JPG", format::count(st.photos)))
                 .font(theme::MONO)
                 .color(pal.muted),
         );
     }
-    if s.videos > 0 {
+    if st.videos > 0 {
         stats = stats.child(
-            text(format!("{} MP4", format::count(s.videos)))
+            text(format!("{} MP4", format::count(st.videos)))
                 .font(theme::MONO)
                 .color(pal.muted),
         );
     }
     stats = stats.child(
-        text(format::bytes(s.bytes))
+        text(format::bytes(st.bytes))
             .font(theme::MONO)
             .color(pal.muted),
     );
@@ -139,6 +150,7 @@ mod tests {
             path: PathBuf::new(),
             date,
             stats: Stats::default(),
+            files: Vec::new(),
         }
     }
 

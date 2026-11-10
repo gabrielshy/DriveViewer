@@ -15,3 +15,9 @@ path = "src/main.rs"
 rune = { workspace = true }
 dv-scan = { path = "../dv-scan" }
 dv-drives = { path = "../dv-drives" }
+dv-preview = { path = "../dv-preview" }
+dv-cache = { path = "../dv-cache" }
+
+[dev-dependencies]
+tempfile = { workspace = true }
+image = { workspace = true }

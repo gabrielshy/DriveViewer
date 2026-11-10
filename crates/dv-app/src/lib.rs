@@ -1,11 +1,12 @@
 //! DriveViewer: the Rune app crate. Everything that knows about Rune lives here.
 
 pub mod format;
+pub mod previews;
 pub mod state;
 pub mod theme;
 pub mod view;
 
-pub use state::{DriveView, ScanStatus, State, fixture, poll, setup};
+pub use state::{DriveView, ScanStatus, State, ThumbState, fixture, plan_previews, poll, setup};
 pub use view::view;
 
 use rune::AppSpec;

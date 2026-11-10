@@ -1,6 +1,7 @@
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant, SystemTime};
 
 use crate::date::{Date, date_in_name};
 use crate::kind::{FileKind, kind_of};
@@ -17,6 +18,10 @@ pub const SKIP_DIRS: [&str; 5] = [
 /// How often `scan` reports progress, in files.
 const PROGRESS_EVERY: u64 = 500;
 
+/// Progress also fires when this long has passed since the last emit, so a cold directory of
+/// thousands of files still shows movement.
+const PROGRESS_FLOOR: Duration = Duration::from_millis(250);
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Stats {
     pub files: u64,
@@ -27,12 +32,22 @@ pub struct Stats {
     pub others: u64,
 }
 
+/// One file under a project, with its path relative to the drive root.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FileEntry {
+    pub rel_path: PathBuf,
+    pub size: u64,
+    pub modified: SystemTime,
+    pub kind: FileKind,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Project {
     pub name: String,
     pub path: PathBuf,
     pub date: Option<Date>,
     pub stats: Stats,
+    pub files: Vec<FileEntry>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -102,27 +117,33 @@ impl Tree {
     }
 }
 
-/// Counts files and bytes under `dir`, recursively, into `stats`. Unreadable entries are skipped.
 struct Walker<'a> {
     on_progress: &'a mut dyn FnMut(Progress),
     files: u64,
     bytes: u64,
+    last_emit: Instant,
 }
 
 impl Walker<'_> {
+    fn emit(&mut self) {
+        self.last_emit = Instant::now();
+        (self.on_progress)(Progress {
+            files: self.files,
+            bytes: self.bytes,
+            bucket_done: None,
+        });
+    }
+
     fn tick(&mut self, bytes: u64) {
         self.files += 1;
         self.bytes += bytes;
-        if self.files.is_multiple_of(PROGRESS_EVERY) {
-            (self.on_progress)(Progress {
-                files: self.files,
-                bytes: self.bytes,
-                bucket_done: None,
-            });
+        if self.files.is_multiple_of(PROGRESS_EVERY) || self.last_emit.elapsed() >= PROGRESS_FLOOR {
+            self.emit();
         }
     }
 
     fn bucket_done(&mut self, name: &str) {
+        self.last_emit = Instant::now();
         (self.on_progress)(Progress {
             files: self.files,
             bytes: self.bytes,
@@ -130,7 +151,8 @@ impl Walker<'_> {
         });
     }
 
-    fn walk(&mut self, dir: &Path, stats: &mut Stats) {
+    /// Counts files under `dir` into `stats` and appends a `FileEntry` for each to `out`.
+    fn walk(&mut self, root: &Path, dir: &Path, stats: &mut Stats, out: &mut Vec<FileEntry>) {
         let Ok(entries) = fs::read_dir(dir) else {
             return;
         };
@@ -141,10 +163,21 @@ impl Walker<'_> {
             }
             let path = entry.path();
             if ft.is_dir() {
-                self.walk(&path, stats);
+                self.walk(root, &path, stats, out);
             } else if let Ok(meta) = entry.metadata() {
                 let len = meta.len();
-                stats.add(kind_of(&path), len);
+                let kind = kind_of(&path);
+                stats.add(kind, len);
+                let rel_path = path
+                    .strip_prefix(root)
+                    .map(Path::to_path_buf)
+                    .unwrap_or_else(|_| path.clone());
+                out.push(FileEntry {
+                    rel_path,
+                    size: len,
+                    modified: meta.modified().unwrap_or(SystemTime::UNIX_EPOCH),
+                    kind,
+                });
                 self.tick(len);
             }
         }
@@ -165,6 +198,7 @@ pub fn scan(root: &Path, on_progress: &mut dyn FnMut(Progress)) -> io::Result<Tr
         on_progress,
         files: 0,
         bytes: 0,
+        last_emit: Instant::now(),
     };
     let mut tree = Tree {
         root: root.to_path_buf(),
@@ -204,13 +238,15 @@ pub fn scan(root: &Path, on_progress: &mut dyn FnMut(Progress)) -> io::Result<Tr
                 let cpath = child.path();
                 if cft.is_dir() {
                     let mut stats = Stats::default();
-                    walker.walk(&cpath, &mut stats);
+                    let mut files = Vec::new();
+                    walker.walk(root, &cpath, &mut stats, &mut files);
                     let pname = name_of(&cpath);
                     bucket.projects.push(Project {
                         date: date_in_name(&pname),
                         name: pname,
                         path: cpath,
                         stats,
+                        files,
                     });
                 } else if let Ok(meta) = child.metadata() {
                     bucket.loose.add(kind_of(&cpath), meta.len());
@@ -372,5 +408,58 @@ mod tests {
     fn missing_root_is_an_error() {
         let err = scan(Path::new("Z:/definitely/not/here"), &mut |_| {});
         assert!(err.is_err());
+    }
+
+    #[test]
+    fn projects_list_their_files_with_relative_paths() {
+        let dir = fixture();
+        let tree = scan(dir.path(), &mut |_| {}).unwrap();
+        let dance = tree.buckets[0]
+            .projects
+            .iter()
+            .find(|p| p.name == "2026.10.24 Dance Night")
+            .unwrap();
+        let mut rel: Vec<String> = dance
+            .files
+            .iter()
+            .map(|f| f.rel_path.to_string_lossy().replace('/', "\\"))
+            .collect();
+        rel.sort();
+        assert_eq!(
+            rel,
+            vec![
+                "Client Work\\2026.10.24 Dance Night\\RAW\\FR1.ARW",
+                "Client Work\\2026.10.24 Dance Night\\RAW\\FR2.ARW",
+                "Client Work\\2026.10.24 Dance Night\\Video\\C1.MP4",
+                "Client Work\\2026.10.24 Dance Night\\edit-1.jpg",
+            ]
+        );
+        let raw = dance
+            .files
+            .iter()
+            .find(|f| f.rel_path.ends_with("FR1.ARW"))
+            .unwrap();
+        assert_eq!(raw.size, 5000);
+        assert_eq!(raw.kind, FileKind::Raw);
+        assert!(raw.modified > std::time::UNIX_EPOCH);
+    }
+
+    #[test]
+    fn progress_fires_on_a_time_floor_even_below_500_files() {
+        let emits = std::cell::Cell::new(0);
+        let mut walker = Walker {
+            on_progress: &mut |_| emits.set(emits.get() + 1),
+            files: 0,
+            bytes: 0,
+            last_emit: std::time::Instant::now() - std::time::Duration::from_secs(1),
+        };
+        walker.tick(1);
+        assert_eq!(
+            emits.get(),
+            1,
+            "stale last_emit forces an emit on the first tick"
+        );
+        walker.tick(1);
+        assert_eq!(emits.get(), 1, "a fresh emit holds the next tick back");
     }
 }

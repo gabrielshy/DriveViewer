@@ -19,3 +19,12 @@ drives:
 
 clippy:
     cargo clippy --workspace --all-targets -- -D warnings
+
+# Cold start against the real drive: wipes the local cache first. Prints the picks-tier timing.
+cold:
+    powershell -Command "Remove-Item -Recurse -Force \"$env:LOCALAPPDATA\DriveViewer\" -ErrorAction SilentlyContinue"
+    powershell -Command "$env:DV_TIMING='1'; cargo run -p dv-app"
+
+# Warm start: cache intact.
+warm:
+    powershell -Command "$env:DV_TIMING='1'; cargo run -p dv-app"

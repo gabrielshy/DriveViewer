@@ -2094,3 +2094,36 @@ Claude-Session: https://claude.ai/code/session_01WWNRHyQZoFaJXBV7cSM9TW"
 - Hard constraints: nothing writes to the drive (cache under LOCALAPPDATA; `store` writes only there). No UI-thread IO: `setup` opens the image cache and pipeline (no reads), workers do everything else; `drain` only receives. `poll` truth: `apply_preview` returns false for unplanned files.
 - Type consistency: `FileEntry { rel_path, size, modified, kind }` is used identically in Tasks 1, 5, 6. `PreviewMsg { serial, rel_path, result: Result<Tile, String> }` in Tasks 5 and 6. `Tile { width, height, rgba }` in 5, 6. `Lookup::{Hit(PathBuf), Failed, Miss}` in 4, 5. `contact_sheet_picks(&[FileEntry], &HashSet<PathBuf>, usize) -> Vec<&FileEntry>` in 1 and 6. Keys `tile-{serial:08X}-{project}-{i}` in Task 7 code and test.
 - Risk: `rusqlite` bundled needs a C compiler; the MSVC toolchain Rust already uses provides it. Risk: `image` 0.25 orientation API names; Task 3 says what to do if they are missing.
+
+---
+
+### Task 9: Decode large JPGs at reduced scale (fix for the cold-time and memory misses)
+
+**Why:** Task 8 measured the cold picks tier at 12,265 ms (target 5,000) and the windowed app at about 900 MB (target 400). Many picks are edited JPGs of 5091 by 3355 pixels (20 MB). `thumb::make` decodes them to full size (51 MB of RGB each) before shrinking, and eight workers do that concurrently. Baseline JPEG supports DCT-domain scaling at 1/2, 1/4 and 1/8, which the `jpeg-decoder` crate exposes via `Decoder::scale(w, h)`. Decoding at 1/8 yields about 636 by 419 pixels directly, 64 times less work and memory, and is still above the 512 px target.
+
+**Files:**
+- Modify: `Cargo.toml` (workspace dependency `jpeg-decoder = "0.3"`)
+- Modify: `crates/dv-preview/Cargo.toml` (add `jpeg-decoder = { workspace = true }`)
+- Modify: `crates/dv-preview/src/thumb.rs`
+- Modify: `crates/dv-preview/src/arw.rs` (expose a small TIFF orientation reader) or create `crates/dv-preview/src/exif.rs`
+
+**Interfaces:**
+- Keep every public signature of `thumb::make`, `thumb::tile_rgba`, `for_file`, `Thumb` and the constants unchanged.
+- New (internal, `pub(crate)`): `exif::orientation(exif_bytes: &[u8]) -> Option<u8>` returning the EXIF Orientation tag (0x0112) value 1..=8 from a raw EXIF payload (the bytes after the `Exif\0\0` header, which is a TIFF container), using the same little/big-endian IFD walk `arw.rs` already does; share the `Endian` helper by moving it to a `pub(crate)` module if needed.
+- New (internal): `thumb::decode_scaled(bytes: &[u8], long_edge: u32) -> Result<DynamicImage, PreviewError>`: uses `jpeg_decoder::Decoder::new(Cursor::new(bytes))`, calls `read_info()`, reads `info().width/height`, then `decoder.scale(target_w, target_h)` where the target is the smallest DCT scale that keeps the longer side at or above `long_edge` (jpeg-decoder picks the scale itself from the requested size; request `long_edge` on the long side and the proportional value on the short side), then `decode()`. Convert the `PixelFormat` (`RGB24`, `L8`, `CMYK32`) into a `DynamicImage` (`ImageBuffer<Rgb<u8>>`, `ImageBuffer<Luma<u8>>`, or CMYK converted to RGB with the usual `255 - c * k / 255` formula). Read `decoder.exif_data()` and apply `exif::orientation` through `DynamicImage::apply_orientation(image::metadata::Orientation::from_exif(o))` (check the exact constructor name in the resolved `image` 0.25 source; `Orientation::from_exif(u8) -> Option<Orientation>` exists in recent versions).
+- `thumb::make` and `thumb::tile_rgba` call `decode_scaled` first; on any `jpeg_decoder` error they fall back to the existing `decode_upright` path (so progressive or unusual JPEGs still work), then shrink and encode as before.
+
+**Tests (TDD, in `thumb.rs` and `exif.rs`):**
+1. `exif::orientation` on a synthetic EXIF payload (little-endian TIFF with one IFD0 entry tag 0x0112 SHORT value 6) returns `Some(6)`; big-endian variant returns `Some(6)`; payload without the tag returns `None`; garbage returns `None`.
+2. `decode_scaled` on a synthetic 4000 by 3000 JPEG (build it with `image`'s encoder in the test; use a two-color left/right pattern) with `long_edge = 512` returns an image whose long side is between 512 and 1000 pixels (1/8 scale gives 500, which is below 512, so the decoder must pick 1/4 = 1000; assert `>= 512 && <= 1000`), and the left half is still red and the right half blue.
+3. `make` on that 4000 by 3000 JPEG still yields exactly 512 by 384 and a JPEG payload; the existing `make`/`tile_rgba` tests keep passing unchanged.
+4. A measurement test in `tests/real_drive.rs` (skips without F:): time `for_file(jpg, Kind::Photo)` on one real edited JPG from `F:\Client Work\2026.10.10 Marina Wedding` and print it; assert it is under 150 ms in release and print the value in debug without asserting (use `cfg!(debug_assertions)`).
+5. Record peak memory intuition: no test; note in the report the decoded image size at the chosen scale.
+
+**Acceptance (re-run Task 8's cold measurement):**
+- Wipe `%LOCALAPPDATA%\DriveViewer`, run `DV_TIMING=1 cargo run -p dv-app -- --snap target/m2-cold2.png --size 1440x900 --theme dark --at 180.0` from PowerShell with stderr captured (the implementer of Task 8 found `DV_TIMING` from Git Bash did not reach the process; from PowerShell use `$env:DV_TIMING='1'`). Record the `dv: picks tier complete` line. Target under 5,000 ms. Then launch the windowed app in the background for 25 s and record `WorkingSet64`; target under 400 MB.
+- If the cold time is still over 5,000 ms, record the number and the breakdown you can infer (how many picks were JPG vs ARW: count the picked files' extensions by adding a temporary `eprintln!` under `DV_TIMING` in `plan_previews` that prints the counts once; keep it if it is useful, it is diagnostic only).
+
+**Commit:** `dv-preview: decode large JPGs at DCT-reduced scale; cold picks <ms> ms, RSS <MB> MB` with the two attribution lines:
+Co-Authored-By: Claude Fable 5.1 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01WWNRHyQZoFaJXBV7cSM9TW
