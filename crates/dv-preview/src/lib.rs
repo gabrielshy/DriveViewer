@@ -44,6 +44,7 @@ impl From<std::io::Error> for PreviewError {
 
 pub mod thumb;
 
+pub use exif::CameraInfo;
 pub use thumb::{THUMB_LONG_EDGE, THUMB_QUALITY, TILE_LONG_EDGE, Thumb};
 
 use std::path::Path;
@@ -73,6 +74,25 @@ pub fn for_file(path: &Path, kind: Kind) -> Result<Thumb, PreviewError> {
         }
         Kind::Video => video::thumbnail(path, THUMB_LONG_EDGE),
     }
+}
+
+/// Camera, lens and software from a file's EXIF. Reads only the head of the file (1 MiB of
+/// an ARW, 256 KiB of a JPG); unparseable content gives the default, only IO fails.
+pub fn camera_info(path: &Path, kind: Kind) -> Result<CameraInfo, PreviewError> {
+    use std::io::Read;
+    let limit: u64 = match kind {
+        Kind::Raw => 1024 * 1024,
+        Kind::Photo => 256 * 1024,
+        Kind::Video => return Ok(CameraInfo::default()),
+    };
+    let mut head = Vec::new();
+    std::fs::File::open(path)?
+        .take(limit)
+        .read_to_end(&mut head)?;
+    Ok(match kind {
+        Kind::Raw => exif::camera_info_from_tiff(&head),
+        _ => exif::camera_info_from_jpeg(&head),
+    })
 }
 
 #[cfg(test)]
