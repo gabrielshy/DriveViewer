@@ -78,7 +78,7 @@ fn shelf_headers_summarize_their_bucket() {
 fn an_empty_state_says_so_instead_of_drawing_nothing() {
     let mut rt = Runtime::new(State::default(), view, (1440.0, 900.0), Env::new(true, 1.0));
     rt.frame(0.0);
-    assert!(text_present(&rt, "No drives to show"));
+    assert!(text_present(&rt, "Waiting for a drive"));
 }
 
 #[test]
@@ -121,4 +121,31 @@ fn cards_have_six_tile_slots_keyed_per_project() {
             "tile {i}"
         );
     }
+}
+
+#[test]
+fn each_drive_has_a_header_and_a_set_key() {
+    let rt = runtime();
+    assert!(rt.find("drive-head-F00DCAFE").is_some());
+    assert!(rt.find("drive-set-F00DCAFE").is_some());
+}
+
+#[test]
+fn a_disconnected_drive_is_greyed_and_labelled() {
+    use dv_app::ScanStatus;
+    let mut s = State::default();
+    fixture(&mut s);
+    s.drives[0].status = ScanStatus::Disconnected;
+    let mut rt = Runtime::new(s, view, (1440.0, 900.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    assert!(text_present(&rt, "Disconnected"));
+    let (_, opacity) = rt.presented("drive-set-F00DCAFE").unwrap();
+    assert!(opacity < 0.6, "disconnected set is greyed, got {opacity}");
+}
+
+#[test]
+fn no_drives_means_waiting_not_empty() {
+    let mut rt = Runtime::new(State::default(), view, (1440.0, 900.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    assert!(text_present(&rt, "Waiting for a drive"));
 }
