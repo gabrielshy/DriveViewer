@@ -74,3 +74,9 @@ Design consequences for the M2 plan:
 - One-time check that no `Thumbs.db` appears on a viewed drive after Shell thumbnailing (Windows writes only the central thumbcache by default).
 - Spec 8's film-strip glyph for `NoDecoder` video tiles and a Settings note about ffmpeg are not done.
 - The poll calls `GetVolumeInformationW` on every volume every 2 s; an external HDD may never spin down while the app runs. M6's event-driven watcher removes the poll.
+
+## From the Milestone 3 final review (2026-11-10)
+- M4: extract a single `shell` module (open, reveal with `/select,`, off-thread, comma-safe) before adding more Explorer buttons; run info reads and hashing on a bounded pool; hashing jobs must respect Disconnected and validate the serial against the root letter before reading; make `View` matches exhaustive when adding `View::Storage`; rename `close_project` to a generic go-to-Library.
+- M5: turn the project `tile()` positional parameters into a struct before adding `on_drag`; drag-out uses absolute paths from the current root; Colors and Starred grids should use Rune `virtualize`.
+- M6: per-timestamp local time (`SystemTimeToTzSpecificLocalTime`) since the cached offset goes stale across DST in a long tray session; bounded join of the cache-ops thread on quit so the last star is not lost; toast on star write failure; measure project open on a release build (300 ms target).
+- Real-drive acceptance pending (F: not attached on 2026-11-10): run `just accept-project` and compare timings.
