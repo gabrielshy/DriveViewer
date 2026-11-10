@@ -1,6 +1,11 @@
 # Milestone 3 acceptance: open a project, star two files of one group that are not picks, check
 # they show in the starred strip, that a fresh run leads the project's contact sheet with them and
-# lists them on the Starred screen, then unstar them again so the user's cache keeps no test stars.
+# lists them on the Starred screen, then unstar them again and check the picks are back.
+#
+# Every app run uses a fresh temp cache (DV_CACHE_DIR), deleted at the end, so the user's real
+# cache (stars and previews under %LOCALAPPDATA%\DriveViewer) is never read or written. The
+# unstar step is a functional check, not a cleanup: it taps only the star buttons whose tile the
+# tree reports as starred.
 #
 # Real drive (default): the "4TB SanDisk" at F:, project "Client Work\2026.10.24 Dance Night",
 # group RAW. Exits 2 when -Root is not attached. Pass -Root/-Bucket/-Project/-Group for another
@@ -8,9 +13,8 @@
 #
 # -StandIn: builds a temp folder with "Client Work\2026.10.24 Dance Night\RAW\" (12 generated
 # JPEGs) and "Gym\2026.01.01 Test\a.jpg", substs it to a free letter in Q..Z, runs the same
-# assertions there, then removes the subst and the folder (also on failure). A subst drive reports
-# C:'s volume serial, so its stars are keyed by C:'s serial in the user's cache; the cleanup run
-# removes them and checks the picks are back to the original order.
+# assertions there, then removes the subst and the folder (also on failure). It first removes any
+# stale subst left by an earlier stand-in run that was killed (a letter mapped to dv-standin-*).
 #
 # Taps go by element key through Rune's --script loader; keys with spaces and backslashes work.
 # If a key tap fails ("script: no element with key"), the run is retried tapping the element's
@@ -148,7 +152,7 @@ function Run-Acceptance {
     }
     $tilePrefix = "ptile-$serial-"
     $candidates = @($r2a.Elements | Where-Object {
-        $_.key -and $_.key.StartsWith($tilePrefix) -and $_.path -match "/group-$([regex]::Escape($Group))/" -and
+        $_.key -and $_.key.StartsWith($tilePrefix) -and $_.path -match "/group-\d+-$([regex]::Escape($Group))/" -and
         ($picks0 -notcontains $_.key.Substring($tilePrefix.Length))
     } | Select-Object -First 2)
     if ($candidates.Count -lt 2) { Abort "fewer than two non-pick ptile-* keys in group-$Group" }
@@ -211,28 +215,47 @@ function Run-Acceptance {
     }
     finally {
         if ($starred) {
-            # --- Cleanup: the same two star buttons again ----------------------------------
-            Write-Host 'Cleanup:'
-            if ($script:TapBy -eq 'key') {
-                $r4 = Run-Headless 'cleanup' ($OpenAt + 12) @(
-                    (Tap $OpenAt $cardKey $null),
-                    (Tap ($OpenAt + 3) $starKeys[0] $null),
-                    (Tap ($OpenAt + 4) $starKeys[1] $null))
+            # --- Unstar: a functional check, driven by the current state -------------------
+            # Open the project and tap only the test star buttons the tree reports as starred
+            # (label "Unstar"), so a run that failed half way never toggles a star back on.
+            Write-Host 'Unstar:'
+            $cur = Run-Headless 'unstar-open' ($OpenAt + 4) @(Tap $OpenAt $cardKey $r1.Elements)
+            $on = @($starKeys | Where-Object {
+                    $k = $_
+                    [bool]($cur.Elements | Where-Object { $_.key -eq $k -and $_.label -eq 'Unstar' } | Select-Object -First 1)
+                })
+            Write-Host ("  starred before the unstar: " + ($on -join ', '))
+            Check ($on.Count -eq $starKeys.Count) "both test files read as starred ($($on.Count) of $($starKeys.Count))"
+            if ($on.Count -eq 0) {
+                $r4 = $cur
+            } elseif ($script:TapBy -eq 'key') {
+                $ev = @(Tap $OpenAt $cardKey $null)
+                $t = $OpenAt + 3
+                foreach ($k in $on) { $ev += Tap $t $k $null; $t += 1 }
+                $r4 = Run-Headless 'unstar' ($OpenAt + 12) $ev
             } else {
-                # With both starred the grid sits below the strip; read the rects from run 2b's
-                # tree, unstar the first, then the second from a fresh tree.
-                $c1 = Run-Headless 'cleanup-1' ($OpenAt + 6) @(
-                    (Tap $OpenAt $cardKey $r1.Elements), (Tap ($OpenAt + 3) $starKeys[0] $r2.Elements))
-                $r4 = Run-Headless 'cleanup' ($OpenAt + 12) @(
-                    (Tap $OpenAt $cardKey $r1.Elements), (Tap ($OpenAt + 3) $starKeys[1] $c1.Elements))
+                # x,y mode: each unstar moves the grid, so each tap reads its rect from the tree
+                # of the run before.
+                $i = 0
+                foreach ($k in $on) {
+                    $i++
+                    $cur = Run-Headless "unstar-$i" ($OpenAt + 6) @(
+                        (Tap $OpenAt $cardKey $r1.Elements), (Tap ($OpenAt + 3) $k $cur.Elements))
+                }
+                $r4 = $cur
             }
             $picks4 = Last-Picks $r4.Log
-            Write-Host ("  picks after cleanup: " + ($picks4 -join ', '))
+            Write-Host ("  picks after the unstar: " + ($picks4 -join ', '))
             $leadAfter = @($picks4 | Select-Object -First 2)
             Check (-not ($rels | Where-Object { $leadAfter -contains $_ })) 'the test stars no longer lead the picks'
             Check (($picks4 -join '|') -eq ($picks0 -join '|')) 'the picks are back to the original order'
-            Check (-not (Has-Key $r4.Elements 'starred-strip')) 'no starred-strip after cleanup'
-            $summary.Add("cleanup picks: " + ($leadAfter -join ', '))
+            Check (-not (Has-Key $r4.Elements 'starred-strip')) 'no starred-strip after the unstar'
+            $stillOn = @($starKeys | Where-Object {
+                    $k = $_
+                    [bool]($r4.Elements | Where-Object { $_.key -eq $k -and $_.label -eq 'Unstar' } | Select-Object -First 1)
+                })
+            Check ($stillOn.Count -eq 0) "every test star button reads Star again ($($stillOn.Count) still starred)"
+            $summary.Add("picks after the unstar: " + ($leadAfter -join ', '))
         }
     }
 
@@ -249,8 +272,24 @@ function Run-Acceptance {
 $exitCode = 0
 $substLetter = $null
 $tmp = $null
+# One isolated cache for every app run of this script: the runs share it (run 3 checks that
+# run 2's stars persisted), and it is deleted at the end.
+$cacheDir = Join-Path $env:TEMP ("dv-accept-cache-" + [guid]::NewGuid().ToString('N').Substring(0, 8))
+New-Item -ItemType Directory -Force $cacheDir | Out-Null
+$env:DV_CACHE_DIR = $cacheDir
+Write-Host "cache: $cacheDir"
 try {
     if ($StandIn) {
+        # Sweep: a stand-in run that was killed leaves its subst behind; drop any letter mapped
+        # to a dv-standin-* folder, and the folder with it.
+        foreach ($line in @(subst)) {
+            if ($line -match '^([A-Z]):\\: => (.*\\dv-standin-[0-9a-f]{8})\s*$') {
+                Write-Host "removing stale subst $($Matches[1]): -> $($Matches[2])" -ForegroundColor Yellow
+                $stale = $Matches[2]
+                subst "$($Matches[1]):" /D | Out-Null
+                Remove-Item -Recurse -Force -LiteralPath $stale -ErrorAction SilentlyContinue
+            }
+        }
         $tmp = Join-Path $env:TEMP ("dv-standin-" + [guid]::NewGuid().ToString('N').Substring(0, 8))
         $raw = Join-Path $tmp 'Client Work\2026.10.24 Dance Night\RAW'
         $gym = Join-Path $tmp 'Gym\2026.01.01 Test'
@@ -287,6 +326,8 @@ catch [AcceptAbort] {
 finally {
     if ($substLetter) { subst "${substLetter}:" /D | Out-Null }
     if ($tmp) { Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue }
+    Remove-Item Env:\DV_CACHE_DIR -ErrorAction SilentlyContinue
+    Remove-Item -Recurse -Force -LiteralPath $cacheDir -ErrorAction SilentlyContinue
 }
 
 if ($exitCode -ne 0) { exit $exitCode }

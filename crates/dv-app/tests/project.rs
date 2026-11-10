@@ -100,7 +100,12 @@ fn nav_starred_shows_starred_view() {
     let rel = first_file();
     assert!(toggle_star(&mut s, SERIAL, &rel));
     let mut rt = build(s);
-    assert!(text_present(&rt, "1"), "the rail counts the star");
+    assert_eq!(rt.state.starred_files.len(), 1);
+    let count = rt
+        .elements()
+        .into_iter()
+        .any(|e| e.path.contains("/nav-starred/") && e.text.as_deref() == Some("1"));
+    assert!(count, "the rail counts the star inside nav-starred");
     click(&mut rt, "nav-starred");
     assert!(rt.find("starred-view").is_some());
     assert!(
@@ -132,6 +137,53 @@ fn escape_closes_project() {
     rt.frame(0.016);
     assert_eq!(rt.state.view, View::Library);
     assert!(rt.find("shelf-F00DCAFE-Client Work").is_some());
+}
+
+#[test]
+fn escape_from_starred_returns_to_library() {
+    let mut rt = runtime();
+    click(&mut rt, "nav-starred");
+    assert_eq!(rt.state.view, View::Starred);
+    rt.key(KeyEvent {
+        key: Key::Escape,
+        mods: Default::default(),
+    });
+    rt.frame(0.016);
+    assert_eq!(rt.state.view, View::Library);
+    assert!(rt.find("shelf-F00DCAFE-Client Work").is_some());
+}
+
+#[test]
+fn show_more_adds_tiles() {
+    let mut s = State::default();
+    fixture(&mut s);
+    let project = &mut s.drives[0].tree.as_mut().unwrap().buckets[0].projects[1];
+    project.files = (0..100u64)
+        .map(|i| dv_scan::FileEntry {
+            rel_path: PathBuf::from(format!("Client Work\\2026.10.24 Dance Night\\{i:03}.jpg")),
+            size: 1,
+            modified: std::time::UNIX_EPOCH + std::time::Duration::from_secs(i),
+            kind: dv_scan::FileKind::Photo,
+        })
+        .collect();
+    assert!(open_project(&mut s, SERIAL, Path::new(DANCE)));
+    let mut rt = build(s);
+    let before = keys_with(&rt, "ptile-").len();
+    assert_eq!(before, 60);
+    // The button sits below 60 tiles: scroll the page to its end first.
+    rt.wheel(700.0, 500.0, -100_000.0);
+    rt.frame(0.016);
+    rt.frame(0.5);
+    click(&mut rt, "show-more-0");
+    let after = keys_with(&rt, "ptile-").len();
+    assert!(after > before, "{before} -> {after}");
+    assert_eq!(after, 100);
+}
+
+#[test]
+fn group_sections_are_keyed_by_index_and_name() {
+    let rt = opened();
+    assert_eq!(keys_with(&rt, "group-"), vec!["group-0-RAW".to_string()]);
 }
 
 #[test]

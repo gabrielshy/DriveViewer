@@ -24,14 +24,8 @@ pub fn rail(s: &State) -> El {
     }
     rail = rail.child(drives);
 
-    // Stars on connected drives, the same set the Starred screen shows.
-    let stars: usize = s
-        .drives
-        .iter()
-        .filter(|d| d.status != ScanStatus::Disconnected)
-        .filter_map(|d| s.stars.get(&d.drive.serial))
-        .map(|set| set.len())
-        .sum();
+    // Starred files on connected drives: the same list the Starred screen shows.
+    let stars: usize = s.visible_starred().count();
     let on_library = matches!(s.view, View::Library | View::Project { .. });
     let nav = col()
         .gap(2.0)

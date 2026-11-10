@@ -26,8 +26,16 @@ pub enum View {
 /// One folder of a project (or the files at its root), in display order.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Group {
+    /// The label: the folder's name, `Edits`/`Files` for the project root, and
+    /// `{name} (folder)` for a folder that shares the root group's label.
     pub name: String,
+    /// True for the files at the project root.
+    pub root: bool,
+    /// Photos, raws and videos, the files the grid shows.
     pub files: Vec<FileEntry>,
+    /// Files of `FileKind::Other` (sidecars, documents): counted, never shown as tiles.
+    pub others: usize,
+    /// Bytes of every file in the group, `others` included.
     pub bytes: u64,
     /// How many of `files` the screen shows (and has asked tiles for).
     pub shown: usize,
@@ -42,6 +50,10 @@ pub const PAGE: usize = 120;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ProjectModel {
     pub serial: u32,
+    /// The project's path relative to the drive root: what identifies it across a re-plug
+    /// that changes the drive letter.
+    pub rel: PathBuf,
+    /// The absolute path under the drive's current root, for display, Explorer and copying.
     pub path: PathBuf,
     pub name: String,
     pub bucket: String,
@@ -101,21 +113,44 @@ pub fn group_files(root: &Path, project: &Project) -> Vec<Group> {
     });
     let any_raw_folder = folders.iter().any(|(_, files)| has(files, FileKind::Raw));
     let mut groups = Vec::with_capacity(folders.len() + 1);
+    let root_label = if any_raw_folder { "Edits" } else { "Files" };
     if !root_files.is_empty() {
-        let name = if any_raw_folder { "Edits" } else { "Files" };
-        groups.push(make_group(name.to_string(), root_files));
+        groups.push(make_group(root_label.to_string(), true, root_files));
     }
-    groups.extend(folders.into_iter().map(|(n, f)| make_group(n, f)));
+    let has_root = !groups.is_empty();
+    groups.extend(folders.into_iter().map(|(n, f)| {
+        let label = if has_root && n.eq_ignore_ascii_case(root_label) {
+            format!("{n} (folder)")
+        } else {
+            n
+        };
+        make_group(label, false, f)
+    }));
     groups
 }
 
-fn make_group(name: String, mut files: Vec<FileEntry>) -> Group {
+fn make_group(name: String, root: bool, all: Vec<FileEntry>) -> Group {
+    let bytes = all.iter().map(|f| f.size).sum();
+    let (mut files, others): (Vec<FileEntry>, Vec<FileEntry>) =
+        all.into_iter().partition(|f| f.kind != FileKind::Other);
     files.sort_by(by_time_then_path);
     Group {
         name,
-        bytes: files.iter().map(|f| f.size).sum(),
+        root,
+        bytes,
+        others: others.len(),
         shown: files.len().min(INITIAL_SHOWN),
         files,
+    }
+}
+
+/// Carries each old group's `shown` over to the new group with the same name, clamped to the
+/// new group's size (a group that shrank shows what is left; a new group keeps its default).
+pub fn carry_shown(old: &[Group], new: &mut [Group]) {
+    for g in new.iter_mut() {
+        if let Some(o) = old.iter().find(|o| o.name == g.name) {
+            g.shown = o.shown.min(g.files.len()).max(g.shown.min(g.files.len()));
+        }
     }
 }
 
@@ -290,6 +325,58 @@ mod tests {
             groups[0].files[0].rel_path,
             PathBuf::from("Client Work\\P\\a.jpg")
         );
+    }
+
+    #[test]
+    fn a_folder_named_like_the_root_group_is_labelled_as_a_folder() {
+        let p = project(vec![
+            entry("Client Work\\P\\a.jpg", FileKind::Photo, 1),
+            entry("Client Work\\P\\RAW\\r1.ARW", FileKind::Raw, 2),
+            entry("Client Work\\P\\Edits\\e.jpg", FileKind::Photo, 3),
+        ]);
+        let groups = group_files(Path::new("F:\\"), &p);
+        let names: Vec<&str> = groups.iter().map(|g| g.name.as_str()).collect();
+        assert_eq!(names, ["Edits", "RAW", "Edits (folder)"]);
+        assert!(groups[0].root && !groups[2].root);
+        // Without root files there is no clash, so the folder keeps its own name.
+        let p = project(vec![entry(
+            "Client Work\\P\\Files\\x.jpg",
+            FileKind::Photo,
+            1,
+        )]);
+        assert_eq!(group_files(Path::new("F:\\"), &p)[0].name, "Files");
+    }
+
+    #[test]
+    fn other_files_are_counted_not_shown() {
+        let p = project(vec![
+            entry("Client Work\\P\\a.jpg", FileKind::Photo, 1),
+            entry("Client Work\\P\\a.xmp", FileKind::Other, 1),
+            entry("Client Work\\P\\notes.txt", FileKind::Other, 1),
+        ]);
+        let g = &group_files(Path::new("F:\\"), &p)[0];
+        assert_eq!(g.files.len(), 1);
+        assert_eq!(g.others, 2);
+        assert_eq!(g.bytes, 30);
+        assert_eq!(g.shown, 1);
+    }
+
+    #[test]
+    fn carry_shown_keeps_paging_by_name_and_clamps() {
+        let files = |n: u64| -> Vec<FileEntry> {
+            (0..n)
+                .map(|i| entry(&format!("Client Work\\P\\f{i:03}.jpg"), FileKind::Photo, i))
+                .collect()
+        };
+        let mut old = group_files(Path::new("F:\\"), &project(files(300)));
+        show_more(&mut old[0]);
+        assert_eq!(old[0].shown, 180);
+        let mut new = group_files(Path::new("F:\\"), &project(files(299)));
+        carry_shown(&old, &mut new);
+        assert_eq!(new[0].shown, 180);
+        let mut small = group_files(Path::new("F:\\"), &project(files(100)));
+        carry_shown(&old, &mut small);
+        assert_eq!(small[0].shown, 100);
     }
 
     #[test]

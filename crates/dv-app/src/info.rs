@@ -29,54 +29,65 @@ pub enum InfoMsg {
     },
 }
 
+/// Software samples `pick_samples` returns at most.
+pub const SOFTWARE_SAMPLES: usize = 3;
+
+/// The files whose EXIF the info worker reads.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Samples {
+    /// For camera and lenses: raws when the project has any, else photos.
+    pub camera: Vec<FileEntry>,
+    /// For "Edited in": photos only (exports carry the editor's name; raws carry firmware).
+    pub software: Vec<FileEntry>,
+}
+
 /// Reads `camera_info` from each sample under `root`, merges, sends `Ready` and wakes. `path` is
 /// the project's path, echoed back so a reply for a project closed meanwhile can be dropped.
 pub fn spawn(
     serial: u32,
     root: PathBuf,
     path: PathBuf,
-    samples: Vec<FileEntry>,
+    samples: Samples,
     tx: Sender<InfoMsg>,
     wake: Wake,
 ) -> std::io::Result<JoinHandle<()>> {
     thread::Builder::new()
         .name("dv-info".into())
         .spawn(move || {
-            let infos = samples
-                .iter()
-                .filter_map(|f| {
-                    let kind = match f.kind {
-                        FileKind::Raw => Kind::Raw,
-                        FileKind::Photo => Kind::Photo,
-                        _ => return None,
-                    };
-                    dv_preview::camera_info(&root.join(&f.rel_path), kind).ok()
-                })
-                .collect();
-            let info = merge(infos);
+            let read = |files: &[FileEntry]| -> Vec<CameraInfo> {
+                files
+                    .iter()
+                    .filter_map(|f| {
+                        let kind = match f.kind {
+                            FileKind::Raw => Kind::Raw,
+                            FileKind::Photo => Kind::Photo,
+                            _ => return None,
+                        };
+                        dv_preview::camera_info(&root.join(&f.rel_path), kind).ok()
+                    })
+                    .collect()
+            };
+            let info = merge(read(&samples.camera), read(&samples.software));
             if tx.send(InfoMsg::Ready { serial, path, info }).is_ok() {
                 (*wake)();
             }
         })
 }
 
-/// Raws if the project has any, else photos, in capture order: `SAMPLES` of them spread evenly
-/// across the shoot, first and last included.
-pub fn pick_samples(files: &[FileEntry]) -> Vec<FileEntry> {
-    let kind = if files.iter().any(|f| f.kind == FileKind::Raw) {
-        FileKind::Raw
-    } else {
-        FileKind::Photo
-    };
+/// `k` files of `kind` in capture order, spread evenly across the shoot, first and last
+/// included.
+fn spread(files: &[FileEntry], kind: FileKind, k: usize) -> Vec<FileEntry> {
     let mut pool: Vec<&FileEntry> = files.iter().filter(|f| f.kind == kind).collect();
     pool.sort_by(|a, b| {
         a.modified
             .cmp(&b.modified)
             .then_with(|| a.rel_path.cmp(&b.rel_path))
     });
-    let k = SAMPLES;
     if pool.len() <= k {
         return pool.into_iter().cloned().collect();
+    }
+    if k == 1 {
+        return vec![pool[0].clone()];
     }
     let last = pool.len() - 1;
     (0..k)
@@ -84,22 +95,52 @@ pub fn pick_samples(files: &[FileEntry]) -> Vec<FileEntry> {
         .collect()
 }
 
+/// Camera samples: `SAMPLES` raws if the project has any, else photos. Software samples: up
+/// to `SOFTWARE_SAMPLES` photos. Both spread evenly across the shoot.
+pub fn pick_samples(files: &[FileEntry]) -> Samples {
+    let kind = if files.iter().any(|f| f.kind == FileKind::Raw) {
+        FileKind::Raw
+    } else {
+        FileKind::Photo
+    };
+    Samples {
+        camera: spread(files, kind, SAMPLES),
+        software: spread(files, FileKind::Photo, SOFTWARE_SAMPLES),
+    }
+}
+
 fn non_empty(s: &Option<String>) -> Option<&str> {
     s.as_deref().map(str::trim).filter(|s| !s.is_empty())
 }
 
-/// First non-empty make, model and software win; lenses are the distinct ones in first-seen
-/// order, at most `MAX_LENSES`.
-pub fn merge(infos: Vec<CameraInfo>) -> ProjectInfo {
+/// Camera and lenses from `camera` (first non-empty make and model win; lenses are the
+/// distinct ones in first-seen order, at most `MAX_LENSES`). Software from `software` only:
+/// the first non-empty one that is not camera firmware (a value starting with a model string
+/// either set reports, as in `ILCE-7M4 v3.01`).
+pub fn merge(camera: Vec<CameraInfo>, software: Vec<CameraInfo>) -> ProjectInfo {
     let first = |get: fn(&CameraInfo) -> &Option<String>| {
-        infos
+        camera
             .iter()
             .find_map(|i| non_empty(get(i)))
             .map(str::to_string)
     };
     let make = first(|i| &i.make);
     let model = first(|i| &i.model);
-    let software = first(|i| &i.software);
+    let models: Vec<String> = camera
+        .iter()
+        .chain(&software)
+        .filter_map(|i| non_empty(&i.model))
+        .map(str::to_lowercase)
+        .collect();
+    let software = software
+        .iter()
+        .filter_map(|i| non_empty(&i.software))
+        .find(|sw| {
+            let sw = sw.to_lowercase();
+            !models.iter().any(|m| sw.starts_with(m.as_str()))
+        })
+        .map(str::to_string);
+    let infos = camera;
     let mut lenses: Vec<String> = Vec::new();
     for lens in infos.iter().filter_map(|i| non_empty(&i.lens)) {
         if lenses.len() == MAX_LENSES {
@@ -179,9 +220,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn merge_names_the_body_and_collects_lenses() {
-        let info = merge(vec![
+    fn raws() -> Vec<CameraInfo> {
+        vec![
             ci("", "", "", ""),
             ci(
                 "SONY",
@@ -190,14 +230,41 @@ mod tests {
                 "ILCE-7M4 v3.01",
             ),
             ci("SONY", "ILCE-7M4", "FE 24-70mm F2.8 GM II", ""),
-            ci("SONY", "ILCE-7M4", "FE 85mm F1.4 GM", "Lightroom"),
-        ]);
+            ci("SONY", "ILCE-7M4", "FE 85mm F1.4 GM", "ILCE-7M4 v3.01"),
+        ]
+    }
+
+    #[test]
+    fn merge_names_the_body_and_takes_software_from_the_exports() {
+        let jpg = ci(
+            "SONY",
+            "ILCE-7M4",
+            "",
+            "Adobe Photoshop Lightroom Classic 14.4 (Windows)",
+        );
+        let info = merge(raws(), vec![jpg]);
         assert_eq!(info.camera.as_deref(), Some("Sony a7 IV"));
         assert_eq!(
             info.lenses,
             vec!["FE 24-70mm F2.8 GM II", "FE 85mm F1.4 GM"]
         );
-        assert_eq!(info.software.as_deref(), Some("ILCE-7M4 v3.01"));
+        assert_eq!(
+            info.software.as_deref(),
+            Some("Adobe Photoshop Lightroom Classic 14.4 (Windows)")
+        );
+    }
+
+    #[test]
+    fn raws_only_report_no_software() {
+        let info = merge(raws(), vec![]);
+        assert_eq!(info.camera.as_deref(), Some("Sony a7 IV"));
+        assert_eq!(info.software, None);
+    }
+
+    #[test]
+    fn camera_firmware_in_a_jpg_is_not_an_editor() {
+        let ooc = ci("SONY", "ILCE-7M4", "", "ILCE-7M4 v3.01");
+        assert_eq!(merge(vec![ooc.clone()], vec![ooc]).software, None);
     }
 
     #[test]
@@ -207,10 +274,11 @@ mod tests {
                 .iter()
                 .map(|l| ci("", "", l, ""))
                 .collect(),
+            vec![],
         );
         assert_eq!(info.lenses, vec!["a", "b", "c"]);
         assert_eq!(info.camera, None);
-        assert_eq!(merge(vec![]), ProjectInfo::default());
+        assert_eq!(merge(vec![], vec![]), ProjectInfo::default());
     }
 
     #[test]
@@ -246,12 +314,27 @@ mod tests {
             .collect();
         files.push(entry("a.jpg", FileKind::Photo, 50));
         files.reverse();
-        let s = pick_samples(&files);
+        let samples = pick_samples(&files);
+        let s = &samples.camera;
         assert_eq!(s.len(), 12);
         assert!(s.iter().all(|f| f.kind == FileKind::Raw));
         assert_eq!(s[0].rel_path, PathBuf::from("r000.ARW"));
         assert_eq!(s[11].rel_path, PathBuf::from("r099.ARW"));
         assert!(s.windows(2).all(|w| w[0].modified < w[1].modified));
+        assert_eq!(samples.software, vec![entry("a.jpg", FileKind::Photo, 50)]);
+    }
+
+    #[test]
+    fn software_samples_are_three_photos_spread() {
+        let files: Vec<FileEntry> = (0..10)
+            .map(|i| entry(&format!("p{i}.jpg"), FileKind::Photo, i))
+            .collect();
+        let names: Vec<PathBuf> = pick_samples(&files)
+            .software
+            .into_iter()
+            .map(|f| f.rel_path)
+            .collect();
+        assert_eq!(names, ["p0.jpg", "p5.jpg", "p9.jpg"].map(PathBuf::from));
     }
 
     #[test]
@@ -261,7 +344,7 @@ mod tests {
             entry("c.MP4", FileKind::Video, 1),
             entry("a.jpg", FileKind::Photo, 1),
         ];
-        let s = pick_samples(&files);
+        let s = pick_samples(&files).camera;
         let names: Vec<_> = s.iter().map(|f| f.rel_path.clone()).collect();
         assert_eq!(names, vec![PathBuf::from("a.jpg"), PathBuf::from("b.jpg")]);
     }

@@ -16,15 +16,18 @@ pub enum CacheCmd {
         rel_path: PathBuf,
         on: bool,
     },
-    LoadStars {
-        serial: u32,
-    },
+    /// `seq` comes back in the reply, so the state can drop a reply a newer load supersedes.
+    LoadStars { serial: u32, seq: u64 },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum StarsMsg {
-    /// Every star on one drive, original case, newest first.
-    Loaded { serial: u32, stars: Vec<PathBuf> },
+    /// Every star on one drive, original case, newest first, for the `LoadStars` with `seq`.
+    Loaded {
+        serial: u32,
+        seq: u64,
+        stars: Vec<PathBuf>,
+    },
 }
 
 pub struct CacheOps {
@@ -98,7 +101,7 @@ fn run(cache_dir: PathBuf, rx: Receiver<CacheCmd>, tx: Sender<StarsMsg>, wake: W
                     WRITE_FAILED.call_once(|| eprintln!("dv: could not save a star: {e}"));
                 }
             }
-            CacheCmd::LoadStars { serial } => {
+            CacheCmd::LoadStars { serial, seq } => {
                 let stars = match cache.as_ref().map(|c| c.stars_for(serial)) {
                     Some(Ok(stars)) => stars,
                     Some(Err(e)) => {
@@ -107,7 +110,7 @@ fn run(cache_dir: PathBuf, rx: Receiver<CacheCmd>, tx: Sender<StarsMsg>, wake: W
                     }
                     None => Vec::new(),
                 };
-                if tx.send(StarsMsg::Loaded { serial, stars }).is_err() {
+                if tx.send(StarsMsg::Loaded { serial, seq, stars }).is_err() {
                     return;
                 }
                 (*wake)();
@@ -154,19 +157,21 @@ mod tests {
             rel_path: b,
             on: false,
         });
-        ops.send(CacheCmd::LoadStars { serial: 7 });
+        ops.send(CacheCmd::LoadStars { serial: 7, seq: 1 });
         assert_eq!(
             recv(&rx),
             StarsMsg::Loaded {
                 serial: 7,
+                seq: 1,
                 stars: vec![a.clone()]
             }
         );
-        ops.send(CacheCmd::LoadStars { serial: 8 });
+        ops.send(CacheCmd::LoadStars { serial: 8, seq: 2 });
         assert_eq!(
             recv(&rx),
             StarsMsg::Loaded {
                 serial: 8,
+                seq: 2,
                 stars: vec![]
             }
         );

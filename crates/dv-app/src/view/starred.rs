@@ -1,50 +1,37 @@
 //! The Starred screen: every starred file on the connected drives, captioned with its
 //! bucket and project.
 
-use dv_cache::path_key;
 use rune::{El, col, row, text};
 
 use crate::format;
-use crate::state::{ScanStatus, State};
+use crate::state::State;
 use crate::theme::{self, palette};
 
-use super::card::display_name;
-use super::project::{columns, grid, tile};
+use super::project::{TileAt, columns, grid, tile};
 
 /// Lists stars in drive-tree order (bucket, project, file), not in the order they were
-/// starred: the state keeps no star timestamps. Star-time order is deferred.
+/// starred: the state keeps no star timestamps. Star-time order is deferred. Reads the
+/// resolved `starred_files`, so a frame never walks a drive tree.
 pub fn starred(s: &State) -> El {
     let p = palette();
     let mut tiles = Vec::new();
-    for d in &s.drives {
-        if d.status == ScanStatus::Disconnected {
-            continue;
-        }
-        let serial = d.drive.serial;
-        let (Some(tree), Some(set)) = (d.tree.as_ref(), s.stars.get(&serial)) else {
+    for e in s.visible_starred() {
+        let Some(root) = s
+            .drives
+            .iter()
+            .find(|d| d.drive.serial == e.serial)
+            .and_then(|d| d.tree.as_ref())
+            .map(|t| t.root.as_path())
+        else {
             continue;
         };
-        if set.is_empty() {
-            continue;
-        }
-        for b in &tree.buckets {
-            for pr in &b.projects {
-                let caption = format!("{} / {}", b.name, display_name(pr));
-                for f in &pr.files {
-                    if set.contains(&path_key(&f.rel_path)) {
-                        tiles.push(tile(
-                            s,
-                            "",
-                            serial,
-                            &tree.root,
-                            f,
-                            Some(caption.clone()),
-                            None,
-                        ));
-                    }
-                }
-            }
-        }
+        let at = TileAt {
+            serial: e.serial,
+            root,
+            project_rel: &e.project_rel,
+        };
+        let caption = format!("{} / {}", e.bucket, e.project_name);
+        tiles.push(tile(s, "", &at, &e.file, Some(caption), None));
     }
 
     let n = tiles.len();

@@ -119,9 +119,22 @@ fn read_ascii(tiff: &[u8], endian: Endian, e: &Entry) -> Option<String> {
         let off = endian.u32(e.field) as usize;
         tiff.get(off..off.checked_add(len)?)?
     };
-    let text = String::from_utf8_lossy(bytes);
-    let text = text.trim_end_matches(|c: char| c == '\0' || c.is_whitespace());
-    let text = text.trim_start();
+    clean_ascii(bytes)
+}
+
+/// Longest text `clean_ascii` keeps, in characters.
+const MAX_ASCII_CHARS: usize = 128;
+
+/// An EXIF ASCII value as display text: cut at the first NUL, control characters dropped,
+/// trimmed, and at most `MAX_ASCII_CHARS` characters. `None` when nothing is left.
+fn clean_ascii(bytes: &[u8]) -> Option<String> {
+    let bytes = bytes.split(|&b| b == 0).next().unwrap_or(&[]);
+    let text: String = String::from_utf8_lossy(bytes)
+        .chars()
+        .filter(|c| !c.is_control())
+        .collect();
+    let text: String = text.trim().chars().take(MAX_ASCII_CHARS).collect();
+    let text = text.trim_end();
     (!text.is_empty()).then(|| text.to_string())
 }
 
@@ -225,6 +238,22 @@ mod tests {
         v.extend_from_slice(&[0, 0]);
         v.extend_from_slice(&w32(0));
         v
+    }
+
+    #[test]
+    fn ascii_values_cut_at_nul_drop_controls_and_cap() {
+        assert_eq!(
+            clean_ascii(b"ILCE-7M4 v3.01\0garbage after"),
+            Some("ILCE-7M4 v3.01".to_string())
+        );
+        assert_eq!(
+            clean_ascii(b" Light\x07room\x1b\r\n "),
+            Some("Lightroom".to_string())
+        );
+        assert_eq!(clean_ascii(b"\0abc"), None);
+        assert_eq!(clean_ascii(b"\x01\x02 "), None);
+        let long = vec![b'x'; 500];
+        assert_eq!(clean_ascii(&long).unwrap().chars().count(), MAX_ASCII_CHARS);
     }
 
     #[test]

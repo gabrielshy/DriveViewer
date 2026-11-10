@@ -8,7 +8,7 @@ use rune::{El, ScrollSpec, SurfaceFit, col, el, row, text};
 
 use crate::format;
 use crate::project::{ProjectModel, shot_label};
-use crate::state::{ScanStatus, State, ThumbState, close_project, show_more_in, toggle_star};
+use crate::state::{State, ThumbState, close_project, show_more_in, toggle_star_in};
 use crate::theme::{self, RADIUS_CONTROL, palette};
 
 use super::card::display_name;
@@ -65,10 +65,12 @@ pub fn find_project<'a>(
     })
 }
 
-fn connected(s: &State, serial: u32) -> bool {
-    s.drives
-        .iter()
-        .any(|d| d.drive.serial == serial && d.status != ScanStatus::Disconnected)
+/// Where a tile sits: the drive, its current root, and the drive-relative path of the
+/// project that holds the file (so a star toggles without searching for the owner).
+pub struct TileAt<'a> {
+    pub serial: u32,
+    pub root: &'a Path,
+    pub project_rel: &'a Path,
 }
 
 /// One photo: an image box with the star button over its top-right corner, the file name
@@ -78,17 +80,18 @@ fn connected(s: &State, serial: u32) -> bool {
 pub fn tile(
     s: &State,
     prefix: &str,
-    serial: u32,
-    root: &Path,
+    at: &TileAt,
     f: &FileEntry,
     caption: Option<String>,
     width: Option<f32>,
 ) -> El {
     let p = palette();
+    let (serial, root) = (at.serial, at.root);
     let id = path_id(&f.rel_path);
     let starred = s.is_starred(serial, &f.rel_path);
 
     let rel = f.rel_path.clone();
+    let owner = at.project_rel.to_path_buf();
     let mut star = row()
         .key(format!("{prefix}star-{serial:08X}-{id}"))
         .role("button")
@@ -101,7 +104,7 @@ pub fn tile(
         // Pinned to the box's top-right corner, so it follows the tile's grown width.
         .pin(None, Some(6.0), Some(6.0), None)
         .on_press(move |s: &mut State| {
-            toggle_star(s, serial, &rel);
+            toggle_star_in(s, serial, &owner, &rel);
         })
         .child(
             text("★")
@@ -115,7 +118,7 @@ pub fn tile(
     };
 
     let full: PathBuf = root.join(&f.rel_path);
-    let online = connected(s, serial);
+    let online = s.is_connected(serial);
     let base = col()
         .w_full()
         .h(96.0)
@@ -224,13 +227,22 @@ pub fn project(s: &State) -> El {
         return col();
     };
     let serial = m.serial;
-    let online = connected(s, serial);
+    let online = s.is_connected(serial);
     let found = find_project(s, serial, &m.path);
     let title = found
         .map(|(_, pr, _)| display_name(pr))
         .unwrap_or_else(|| m.name.clone());
     let root: PathBuf = found.map(|(_, _, r)| r.to_path_buf()).unwrap_or_default();
-    let files: u64 = m.groups.iter().map(|g| g.files.len() as u64).sum();
+    let at = TileAt {
+        serial,
+        root: &root,
+        project_rel: &m.rel,
+    };
+    let files: u64 = m
+        .groups
+        .iter()
+        .map(|g| (g.files.len() + g.others) as u64)
+        .sum();
     let bytes: u64 = m.groups.iter().map(|g| g.bytes).sum();
 
     let breadcrumb = row()
@@ -296,19 +308,20 @@ pub fn project(s: &State) -> El {
     // The grids sit beside the details rail, so they get the content width less the rail.
     let cols = columns(INFO_WIDTH);
 
-    // Starred strip: every starred file of the project, shown or not.
-    let starred: Vec<&FileEntry> = m
-        .groups
+    // Starred strip: every starred file of the project, shown or not, from the resolved list
+    // (no walk over the project's files per frame).
+    let starred: Vec<&FileEntry> = s
+        .starred_files
         .iter()
-        .flat_map(|g| &g.files)
-        .filter(|f| s.is_starred(serial, &f.rel_path))
+        .filter(|e| e.serial == serial && e.project_rel == m.rel && e.file.kind != FileKind::Other)
+        .map(|e| &e.file)
         .collect();
     if !starred.is_empty() {
         let mut strip_rows = col().gap(GAP + 6.0);
         for chunk in starred.chunks(cols) {
             let mut r = row().gap(GAP);
             for f in chunk {
-                r = r.child(tile(s, "strip-", serial, &root, f, None, Some(STRIP_TILE)));
+                r = r.child(tile(s, "strip-", &at, f, None, Some(STRIP_TILE)));
             }
             strip_rows = strip_rows.child(r);
         }
@@ -334,10 +347,22 @@ pub fn project(s: &State) -> El {
     for (i, g) in m.groups.iter().enumerate() {
         let tiles = g.files[..g.shown]
             .iter()
-            .map(|f| tile(s, "", serial, &root, f, None, None))
+            .map(|f| tile(s, "", &at, f, None, None))
             .collect();
+        let mut counts = format!(
+            "{} · {}",
+            format::count(g.files.len() as u64),
+            format::bytes(g.bytes)
+        );
+        if g.others > 0 {
+            let noun = if g.others == 1 { "file" } else { "files" };
+            counts.push_str(&format!(
+                " and {} other {noun}",
+                format::count(g.others as u64)
+            ));
+        }
         let mut section = col()
-            .key(format!("group-{}", g.name))
+            .key(format!("group-{i}-{}", g.name))
             .w_full()
             .gap(14.0)
             .child(
@@ -345,15 +370,7 @@ pub fn project(s: &State) -> El {
                     .gap(10.0)
                     .items_end()
                     .child(text(g.name.clone()).font(theme::UI_STRONG).color(p.text))
-                    .child(
-                        text(format!(
-                            "{} · {}",
-                            format::count(g.files.len() as u64),
-                            format::bytes(g.bytes)
-                        ))
-                        .font(theme::MONO)
-                        .color(p.muted),
-                    ),
+                    .child(text(counts).font(theme::MONO).color(p.muted)),
             )
             .child(grid(tiles, cols));
         if g.shown < g.files.len() {
@@ -422,7 +439,11 @@ fn kind_label(files: &[FileEntry]) -> &'static str {
 fn info_rail(m: &ProjectModel) -> El {
     let p = palette();
     let header = |t: &str| text(t.to_string()).font(theme::UI_MED).color(p.muted);
-    let files: u64 = m.groups.iter().map(|g| g.files.len() as u64).sum();
+    let files: u64 = m
+        .groups
+        .iter()
+        .map(|g| (g.files.len() + g.others) as u64)
+        .sum();
     let bytes: u64 = m.groups.iter().map(|g| g.bytes).sum();
 
     let mut this = col()
@@ -459,7 +480,7 @@ fn info_rail(m: &ProjectModel) -> El {
     let mut gray = 0;
     let mut rows = col().gap(10.0);
     for g in &m.groups {
-        let color = if g.name == "Edits" {
+        let color = if g.root && g.name == "Edits" {
             p.accent
         } else {
             let c = grays[gray % grays.len()];
