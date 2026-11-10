@@ -58,6 +58,9 @@ pub struct State {
     pub thumbs: HashMap<(u32, PathBuf), ThumbState>,
     /// Starred files per drive serial, as `dv_cache::path_key` strings (case-insensitive).
     pub stars: HashMap<u32, HashSet<String>>,
+    /// Serials with a `LoadStars` reply still on its way; a toggle meanwhile asks again so the
+    /// last reply reflects it.
+    stars_loading: HashSet<u32>,
     rx: Option<Receiver<(u32, u32, ScanMsg)>>,
     prx: Option<Receiver<PreviewMsg>>,
     srx: Option<Receiver<StarsMsg>>,
@@ -75,6 +78,9 @@ pub struct State {
     /// Test-only: every preview result in arrival order, planned or not.
     #[cfg(test)]
     pub(crate) preview_order: Vec<PathBuf>,
+    /// Test-only: every cache command `State` meant to send, in order, cache thread or not.
+    #[cfg(test)]
+    pub(crate) cache_cmds: Vec<CacheCmd>,
 }
 
 impl State {
@@ -378,11 +384,19 @@ pub fn plan_previews(s: &mut State, serial: u32) {
     }
 }
 
-/// Asks the cache thread for a drive's stars; `apply_stars` installs them. No-op in tests.
-fn load_stars(s: &State, serial: u32) {
+/// Sends `cmd` to the cache thread (dropped when there is none, as in tests).
+fn send_cache(s: &mut State, cmd: CacheCmd) {
+    #[cfg(test)]
+    s.cache_cmds.push(cmd.clone());
     if let Some(ops) = s.cache_ops.as_ref() {
-        ops.send(CacheCmd::LoadStars { serial });
+        ops.send(cmd);
     }
+}
+
+/// Asks the cache thread for a drive's stars; `apply_stars` installs them.
+fn load_stars(s: &mut State, serial: u32) {
+    s.stars_loading.insert(serial);
+    send_cache(s, CacheCmd::LoadStars { serial });
 }
 
 /// The project's starred files in the tree's own case, for `contact_sheet_picks`.
@@ -413,41 +427,57 @@ pub fn toggle_star(s: &mut State, serial: u32, rel_path: &Path) -> bool {
     } else {
         set.remove(&key);
     }
-    if let Some(ops) = s.cache_ops.as_ref() {
-        ops.send(CacheCmd::SetStar {
+    send_cache(
+        s,
+        CacheCmd::SetStar {
             serial,
             rel_path: rel_path.to_path_buf(),
             on,
-        });
+        },
+    );
+    // A load in flight was read before this write and would undo it: ask again. The cache
+    // thread runs commands in order, so the second reply includes the write.
+    if s.stars_loading.contains(&serial) {
+        send_cache(s, CacheCmd::LoadStars { serial });
     }
     replan_picks(s, serial, Some(&key));
     true
 }
 
-/// The cache thread's stars for one drive: installs them and re-picks every project of that
-/// drive whose tree is already here (otherwise `plan_previews` will use them).
+/// The cache thread's stars for one drive: installs them and, when the drive's scan is `Done`,
+/// re-picks its projects. During a rescan the kept tree is stale, so the set only waits for
+/// the `plan_previews` that follows `Done`. True when the set, picks or tiles changed.
 pub fn apply_stars(s: &mut State, msg: StarsMsg) -> bool {
     match msg {
         StarsMsg::Loaded { serial, stars } => {
-            s.stars
-                .insert(serial, stars.iter().map(|p| path_key(p)).collect());
-            replan_picks(s, serial, None);
-            true
+            s.stars_loading.remove(&serial);
+            let set: HashSet<String> = stars.iter().map(|p| path_key(p)).collect();
+            let set_changed = s
+                .stars
+                .get(&serial)
+                .map_or(!set.is_empty(), |old| *old != set);
+            s.stars.insert(serial, set);
+            let done = s
+                .drives
+                .iter()
+                .any(|d| d.drive.serial == serial && d.status == ScanStatus::Done);
+            let replan_changed = done && replan_picks(s, serial, None);
+            set_changed || replan_changed
         }
     }
 }
 
 /// Recomputes picks for the drive's projects (only the one containing the file whose
 /// `path_key` is `only`, when given). Files that join the picks become `Pending` unless already
-/// `Ready`, and are submitted as Demand jobs.
-fn replan_picks(s: &mut State, serial: u32, only: Option<&str>) {
+/// `Ready`, and are submitted as Demand jobs. True when any picks or tiles changed.
+fn replan_picks(s: &mut State, serial: u32, only: Option<&str>) -> bool {
     let Some(tree) = s
         .drives
         .iter()
         .find(|d| d.drive.serial == serial)
         .and_then(|d| d.tree.as_ref())
     else {
-        return;
+        return false;
     };
     let root = tree.root.clone();
     let mut updates: Vec<((u32, PathBuf), Vec<FileEntry>)> = Vec::new();
@@ -468,6 +498,7 @@ fn replan_picks(s: &mut State, serial: u32, only: Option<&str>) {
         }
     }
     let mut jobs = Vec::new();
+    let mut changed = false;
     for (key, picked) in updates {
         let old: HashSet<&PathBuf> = s
             .picks
@@ -479,8 +510,10 @@ fn replan_picks(s: &mut State, serial: u32, only: Option<&str>) {
                 continue;
             }
             let tk = (serial, f.rel_path.clone());
-            if matches!(s.thumbs.get(&tk), Some(ThumbState::Ready(_))) {
-                continue;
+            match s.thumbs.get(&tk) {
+                Some(ThumbState::Ready(_)) => continue,
+                Some(ThumbState::Pending) => {}
+                _ => changed = true,
             }
             s.thumbs.insert(tk, ThumbState::Pending);
             jobs.push(PreviewJob {
@@ -489,14 +522,18 @@ fn replan_picks(s: &mut State, serial: u32, only: Option<&str>) {
                 entry: f.clone(),
             });
         }
-        s.picks
-            .insert(key, picked.into_iter().map(|f| f.rel_path).collect());
+        let new: Vec<PathBuf> = picked.into_iter().map(|f| f.rel_path).collect();
+        if s.picks.get(&key) != Some(&new) {
+            changed = true;
+            s.picks.insert(key, new);
+        }
     }
     if !jobs.is_empty()
         && let Some(p) = s.pipeline.as_ref()
     {
         p.submit(Tier::Demand, jobs);
     }
+    changed
 }
 
 /// Before every frame. Drains every waiting message; true when any arrived.
@@ -1251,6 +1288,100 @@ mod tests {
         fixture(&mut s);
         assert!(!toggle_star(&mut s, 12345, Path::new("a.jpg")));
         assert!(s.stars.is_empty());
+    }
+
+    #[test]
+    fn loaded_stars_on_a_rescanning_drive_do_not_queue_demand() {
+        let mut s = State::default();
+        fixture(&mut s);
+        let d = s.drives[0].drive.clone();
+        let serial = d.serial;
+        let tree = s.drives[0].tree.clone().unwrap();
+        let (key, files) = first_project(&s);
+        let fourth = files[3].clone();
+        apply_drive(&mut s, DriveEvent::Removed(serial));
+        assert!(apply_drive(&mut s, DriveEvent::Arrived(d)));
+        assert_eq!(s.drives[0].status, ScanStatus::Scanning);
+        assert!(
+            s.drives[0].tree.is_some(),
+            "old tree kept during the rescan"
+        );
+
+        assert!(apply_stars(
+            &mut s,
+            StarsMsg::Loaded {
+                serial,
+                stars: vec![fourth.clone()],
+            }
+        ));
+        assert!(s.is_starred(serial, &fourth));
+        assert!(!s.thumbs.keys().any(|(ser, _)| *ser == serial));
+        assert!(!s.picks.keys().any(|(ser, _)| *ser == serial));
+
+        let cur = s.drives[0].scan_gen;
+        assert!(apply_gen(&mut s, serial, cur, ScanMsg::Done(tree)));
+        assert_eq!(s.picks[&key][0], fourth);
+    }
+
+    #[test]
+    fn a_toggle_during_a_load_asks_for_the_stars_again() {
+        let mut s = State::default();
+        fixture(&mut s);
+        let serial = s.drives[0].drive.serial;
+        plan_previews(&mut s, serial);
+        let (key, files) = first_project(&s);
+        let sixth = files[5].clone();
+        s.stars_loading.insert(serial);
+        assert!(toggle_star(&mut s, serial, &sixth));
+        assert_eq!(
+            s.cache_cmds,
+            vec![
+                CacheCmd::SetStar {
+                    serial,
+                    rel_path: sixth.clone(),
+                    on: true,
+                },
+                CacheCmd::LoadStars { serial },
+            ]
+        );
+        // The stale reply, read before the write, overwrites the toggle...
+        apply_stars(
+            &mut s,
+            StarsMsg::Loaded {
+                serial,
+                stars: vec![],
+            },
+        );
+        assert!(!s.is_starred(serial, &sixth));
+        // ...and the second reply, read after it, restores it.
+        apply_stars(
+            &mut s,
+            StarsMsg::Loaded {
+                serial,
+                stars: vec![sixth.clone()],
+            },
+        );
+        assert!(s.is_starred(serial, &sixth));
+        assert_eq!(s.picks[&key][0], sixth);
+        // No load in flight now: a toggle sends only the write.
+        s.cache_cmds.clear();
+        toggle_star(&mut s, serial, &sixth);
+        assert!(matches!(s.cache_cmds[..], [CacheCmd::SetStar { .. }]));
+    }
+
+    #[test]
+    fn empty_stars_for_a_drive_without_stars_change_nothing() {
+        let mut s = State::default();
+        fixture(&mut s);
+        let serial = s.drives[0].drive.serial;
+        plan_previews(&mut s, serial);
+        assert!(!apply_stars(
+            &mut s,
+            StarsMsg::Loaded {
+                serial,
+                stars: vec![],
+            }
+        ));
     }
 
     #[test]

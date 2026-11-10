@@ -150,15 +150,15 @@ impl Pipeline {
     }
 
     /// Queues `jobs` and wakes every worker: one that skipped a video job must re-check. A job
-    /// whose file is already queued is skipped, except that a Demand job takes over a queued
-    /// Rest job for the same file (a Rest result carries no tile, and Demand wants one).
+    /// whose file is already queued is skipped, except that a Demand or Picks job takes over a
+    /// queued Rest job for the same file (a Rest result carries no tile, and both want one).
     pub fn submit(&self, tier: Tier, jobs: Vec<PreviewJob>) {
         let mut q = self.shared.queues.lock().unwrap();
         let mut fresh = Vec::with_capacity(jobs.len());
         for j in jobs {
             let key = (j.serial, j.entry.rel_path.clone());
             if q.queued.contains(&key) {
-                if tier != Tier::Demand {
+                if tier == Tier::Rest {
                     continue;
                 }
                 let before = q.rest.len();
@@ -844,6 +844,45 @@ mod tests {
         let msgs = collect(&rx, 1);
         assert_eq!(msgs[0].tier, Tier::Demand);
         assert!(matches!(msgs[0].result, Ok(Some(_))));
+        pipe.shutdown();
+    }
+
+    #[test]
+    fn picks_promote_a_job_queued_in_rest() {
+        let drive = tempfile::tempdir().unwrap();
+        let cache_dir = tempfile::tempdir().unwrap();
+        std::fs::write(drive.path().join("r.jpg"), jpg_bytes(400, 300)).unwrap();
+        let (tx, rx) = mpsc::channel();
+        let wake: Wake = Arc::new(|| {});
+        let pipe = Pipeline::start(cache_dir.path().to_path_buf(), 1, tx, wake);
+        pipe.pause_for_test();
+        pipe.submit(
+            Tier::Rest,
+            vec![job(drive.path(), "r.jpg", FileKind::Photo)],
+        );
+        pipe.submit(
+            Tier::Picks,
+            vec![job(drive.path(), "r.jpg", FileKind::Photo)],
+        );
+        assert_eq!(pipe.pending(), (0, 1, 0), "moved from rest to picks");
+        // A second Picks or a Rest submit of the same file is skipped.
+        pipe.submit(
+            Tier::Picks,
+            vec![job(drive.path(), "r.jpg", FileKind::Photo)],
+        );
+        pipe.submit(
+            Tier::Rest,
+            vec![job(drive.path(), "r.jpg", FileKind::Photo)],
+        );
+        assert_eq!(pipe.pending(), (0, 1, 0));
+        pipe.resume_for_test();
+        let msgs = collect(&rx, 1);
+        assert_eq!(msgs[0].tier, Tier::Picks);
+        assert!(matches!(msgs[0].result, Ok(Some(_))));
+        assert!(
+            rx.recv_timeout(Duration::from_millis(300)).is_err(),
+            "the file ran once"
+        );
         pipe.shutdown();
     }
 
