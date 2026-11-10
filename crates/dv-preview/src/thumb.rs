@@ -4,7 +4,7 @@ use std::io::{BufRead, Cursor, Read, Seek, SeekFrom};
 
 use image::codecs::jpeg::JpegEncoder;
 use image::metadata::Orientation;
-use image::{DynamicImage, ImageBuffer, ImageDecoder, ImageReader};
+use image::{DynamicImage, ImageBuffer, ImageDecoder, ImageReader, Rgb};
 
 use crate::PreviewError;
 
@@ -182,6 +182,14 @@ pub fn make_from_reader<R: BufRead + Seek>(
     finish(img, long_edge)
 }
 
+/// Raw 8-bit RGB pixels (row-major, `width * height * 3` bytes) to a stored thumbnail: shrunk
+/// to `THUMB_LONG_EDGE` if larger, JPEG at `THUMB_QUALITY`.
+pub fn encode_rgb(width: u32, height: u32, rgb: Vec<u8>) -> Result<Thumb, PreviewError> {
+    let buf: ImageBuffer<Rgb<u8>, Vec<u8>> = ImageBuffer::from_raw(width, height, rgb)
+        .ok_or_else(|| PreviewError::BadJpeg("RGB buffer does not match its size".into()))?;
+    finish(DynamicImage::ImageRgb8(buf), THUMB_LONG_EDGE)
+}
+
 fn finish(img: DynamicImage, long_edge: u32) -> Result<Thumb, PreviewError> {
     let small = shrink(&img, long_edge);
     let mut out = Cursor::new(Vec::with_capacity(64 * 1024));
@@ -247,6 +255,14 @@ mod tests {
     fn small_images_are_not_enlarged() {
         let t = make(&photo(300, 200), 512).unwrap();
         assert_eq!((t.width, t.height), (300, 200));
+    }
+
+    #[test]
+    fn encode_rgb_shrinks_raw_pixels_to_the_stored_size() {
+        let t = encode_rgb(1024, 576, vec![90u8; 1024 * 576 * 3]).unwrap();
+        assert_eq!((t.width, t.height), (512, 288));
+        assert_eq!(&t.jpeg[..2], &[0xFF, 0xD8]);
+        assert!(encode_rgb(10, 10, vec![0u8; 5]).is_err());
     }
 
     #[test]

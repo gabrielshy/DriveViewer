@@ -792,6 +792,7 @@ dependencies = [
  "image",
  "jpeg-decoder",
  "tempfile",
+ "windows",
 ]
 
 [[package]]

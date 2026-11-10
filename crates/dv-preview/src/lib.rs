@@ -2,6 +2,7 @@
 
 pub mod arw;
 pub(crate) mod exif;
+pub mod video;
 
 use std::fmt;
 
@@ -40,16 +41,18 @@ pub use thumb::{THUMB_LONG_EDGE, THUMB_QUALITY, TILE_LONG_EDGE, Thumb};
 
 use std::path::Path;
 
-/// What kind of file `for_file` is looking at. Videos are not previewed in this milestone.
+/// What kind of file `for_file` is looking at.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
     Raw,
     Photo,
+    Video,
 }
 
 /// A stored-size thumbnail for one file: ARW through its embedded preview, JPG by decoding
 /// the file. Reads the ARW's header and preview only; streams the JPG through a buffered reader.
 /// An ARW's preview JPEG has no EXIF, so the ARW's own IFD0 orientation turns it upright.
+/// A video goes through the Windows Shell's thumbnailer, then ffmpeg (see `video`).
 pub fn for_file(path: &Path, kind: Kind) -> Result<Thumb, PreviewError> {
     match kind {
         Kind::Raw => {
@@ -61,6 +64,7 @@ pub fn for_file(path: &Path, kind: Kind) -> Result<Thumb, PreviewError> {
             let reader = std::io::BufReader::with_capacity(256 * 1024, file);
             thumb::make_from_reader(reader, THUMB_LONG_EDGE)
         }
+        Kind::Video => video::thumbnail(path, THUMB_LONG_EDGE),
     }
 }
 

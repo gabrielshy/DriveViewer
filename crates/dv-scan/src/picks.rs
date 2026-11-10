@@ -7,9 +7,10 @@ use crate::tree::FileEntry;
 /// How many previews a contact sheet shows.
 pub const PICKS: usize = 6;
 
-/// The files a folder's contact sheet shows. Starred photos lead, newest first; the rest of
-/// the slots sample the remaining photos evenly across the shoot by capture time, so six
-/// tiles span the day rather than its first six frames. Videos and other files never appear.
+/// The files a folder's contact sheet shows: photos, raws and videos. Starred files lead,
+/// newest first; the rest of the slots sample the remaining files evenly across the shoot by
+/// capture time, so six tiles span the day rather than its first six frames. Other files
+/// (sidecars, documents) never appear.
 pub fn contact_sheet_picks<'a>(
     files: &'a [FileEntry],
     starred: &HashSet<PathBuf>,
@@ -20,7 +21,7 @@ pub fn contact_sheet_picks<'a>(
     }
     let mut photos: Vec<&FileEntry> = files
         .iter()
-        .filter(|f| matches!(f.kind, FileKind::Photo | FileKind::Raw))
+        .filter(|f| matches!(f.kind, FileKind::Photo | FileKind::Raw | FileKind::Video))
         .collect();
     photos.sort_by(|a, b| {
         a.modified
@@ -95,14 +96,18 @@ mod tests {
     }
 
     #[test]
-    fn videos_and_others_are_never_picked() {
+    fn others_are_never_picked() {
         let files = vec![
             entry("c.mp4", FileKind::Video, 1),
             entry("x.xml", FileKind::Other, 2),
             entry("a.jpg", FileKind::Photo, 3),
         ];
         let picks = contact_sheet_picks(&files, &HashSet::new(), 6);
-        assert_eq!(names(&picks), vec!["a.jpg"]);
+        assert_eq!(
+            names(&picks),
+            vec!["c.mp4", "a.jpg"],
+            "videos are picked, others are not"
+        );
     }
 
     #[test]

@@ -286,7 +286,7 @@ fn make_tile(
     let kind = match job.entry.kind {
         FileKind::Raw => Kind::Raw,
         FileKind::Photo => Kind::Photo,
-        FileKind::Video => return Err("unsupported: video".into()),
+        FileKind::Video => Kind::Video,
         FileKind::Other => return Err("unsupported: not an image".into()),
     };
     let key = FileKey {
@@ -521,16 +521,16 @@ mod tests {
     }
 
     #[test]
-    fn videos_and_other_kinds_are_reported_unsupported_without_touching_the_cache() {
+    fn other_kinds_are_reported_unsupported_without_touching_the_cache() {
         let drive = tempfile::tempdir().unwrap();
         let cache_dir = tempfile::tempdir().unwrap();
-        std::fs::write(drive.path().join("c.mp4"), b"mp4").unwrap();
+        std::fs::write(drive.path().join("c.xml"), b"<xml/>").unwrap();
         let (tx, rx) = mpsc::channel();
         let wake: Wake = Arc::new(|| {});
         let pipe = Pipeline::start(cache_dir.path().to_path_buf(), 1, tx, wake);
         pipe.submit(
             Tier::Rest,
-            vec![job(drive.path(), "c.mp4", FileKind::Video)],
+            vec![job(drive.path(), "c.xml", FileKind::Other)],
         );
         let msgs = collect(&rx, 1);
         assert!(msgs[0].result.as_ref().unwrap_err().contains("unsupported"));

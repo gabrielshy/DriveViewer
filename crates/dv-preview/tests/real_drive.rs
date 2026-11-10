@@ -119,3 +119,31 @@ fn real_portrait_arw_thumb_is_upright() {
         t.height
     );
 }
+
+#[test]
+fn real_mp4_gets_a_thumbnail() {
+    let dir = Path::new(r"F:\Client Work\2026.10.24 Dance Night\Video");
+    if !dir.is_dir() {
+        eprintln!("skipping: drive not present");
+        return;
+    }
+    let mp4 = std::fs::read_dir(dir)
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .find(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("mp4")))
+        .unwrap();
+    let started = std::time::Instant::now();
+    let t = dv_preview::for_file(&mp4, dv_preview::Kind::Video).unwrap();
+    eprintln!(
+        "MP4 -> thumb in {:?} ({}x{})",
+        started.elapsed(),
+        t.width,
+        t.height
+    );
+    assert!(
+        t.width.max(t.height) >= 256,
+        "shell or ffmpeg produced a usable frame"
+    );
+    assert_eq!(&t.jpeg[..2], &[0xFF, 0xD8]);
+}
