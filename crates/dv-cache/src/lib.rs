@@ -68,6 +68,13 @@ CREATE TABLE IF NOT EXISTS files (
     updated_ns     INTEGER NOT NULL,
     PRIMARY KEY (drive_serial, rel_path)
 );
+CREATE TABLE IF NOT EXISTS stars (
+    drive_serial   INTEGER NOT NULL,
+    rel_key        TEXT    NOT NULL,
+    rel_path       TEXT    NOT NULL,
+    starred_ns     INTEGER NOT NULL,
+    PRIMARY KEY (drive_serial, rel_key)
+);
 ";
 
 /// Bumped whenever cached thumbnails made by older code are wrong in a way size and mtime
@@ -122,7 +129,7 @@ fn ns(t: SystemTime) -> i64 {
 }
 
 /// exFAT and NTFS are case-insensitive, so the key is too.
-fn path_key(rel_path: &Path) -> String {
+pub fn path_key(rel_path: &Path) -> String {
     rel_path.to_string_lossy().replace('/', "\\").to_lowercase()
 }
 
@@ -224,6 +231,64 @@ impl Cache {
             |r| r.get(0),
         )?;
         Ok((ok as u64, failed as u64))
+    }
+
+    /// Stars (or unstars) a file. Starring an already-starred file keeps its original time.
+    pub fn set_star(&mut self, serial: u32, rel_path: &Path, on: bool) -> Result<(), CacheError> {
+        if on {
+            self.db.execute(
+                "INSERT OR IGNORE INTO stars (drive_serial, rel_key, rel_path, starred_ns)
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![
+                    serial as i64,
+                    path_key(rel_path),
+                    rel_path.to_string_lossy(),
+                    ns(SystemTime::now())
+                ],
+            )?;
+        } else {
+            self.db.execute(
+                "DELETE FROM stars WHERE drive_serial = ?1 AND rel_key = ?2",
+                params![serial as i64, path_key(rel_path)],
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Starred paths on one drive in their original case, newest first.
+    pub fn stars_for(&self, serial: u32) -> Result<Vec<PathBuf>, CacheError> {
+        let mut stmt = self.db.prepare(
+            "SELECT rel_path FROM stars WHERE drive_serial = ?1 ORDER BY starred_ns DESC, rowid DESC",
+        )?;
+        let rows = stmt.query_map(params![serial as i64], |r| r.get::<_, String>(0))?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(PathBuf::from(row?));
+        }
+        Ok(out)
+    }
+
+    pub fn star_count(&self, serial: u32) -> Result<u64, CacheError> {
+        let n: i64 = self.db.query_row(
+            "SELECT COUNT(*) FROM stars WHERE drive_serial = ?1",
+            params![serial as i64],
+            |r| r.get(0),
+        )?;
+        Ok(n as u64)
+    }
+
+    /// Every star on every drive, newest first, for the Starred view.
+    pub fn all_stars(&self) -> Result<Vec<(u32, PathBuf)>, CacheError> {
+        let mut stmt = self.db.prepare(
+            "SELECT drive_serial, rel_path FROM stars ORDER BY starred_ns DESC, rowid DESC",
+        )?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (serial, path) = row?;
+            out.push((serial as u32, PathBuf::from(path)));
+        }
+        Ok(out)
     }
 }
 
@@ -410,5 +475,37 @@ mod tests {
         }
         let cache = Cache::open(dir.path()).unwrap();
         assert_eq!(cache.count(0xF00D_CAFE).unwrap(), (100, 0));
+    }
+
+    #[test]
+    fn stars_round_trip_case_insensitively_and_keep_original_case() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cache = Cache::open(dir.path()).unwrap();
+        cache
+            .set_star(7, Path::new("Client Work\\Dance Night\\RAW\\FR1.ARW"), true)
+            .unwrap();
+        cache
+            .set_star(7, Path::new("client work\\dance night\\raw\\fr1.arw"), true)
+            .unwrap();
+        cache.set_star(7, Path::new("Gym\\a.jpg"), true).unwrap();
+        cache.set_star(8, Path::new("x.jpg"), true).unwrap();
+        assert_eq!(cache.star_count(7).unwrap(), 2);
+        let stars = cache.stars_for(7).unwrap();
+        assert_eq!(stars.len(), 2);
+        assert!(stars.contains(&PathBuf::from("Client Work\\Dance Night\\RAW\\FR1.ARW")));
+        cache.set_star(7, Path::new("GYM\\A.JPG"), false).unwrap();
+        assert_eq!(cache.star_count(7).unwrap(), 1);
+        assert_eq!(cache.all_stars().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn stars_survive_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        {
+            let mut cache = Cache::open(dir.path()).unwrap();
+            cache.set_star(7, Path::new("a.jpg"), true).unwrap();
+        }
+        let cache = Cache::open(dir.path()).unwrap();
+        assert_eq!(cache.stars_for(7).unwrap(), vec![PathBuf::from("a.jpg")]);
     }
 }
