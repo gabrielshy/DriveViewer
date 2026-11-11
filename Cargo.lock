@@ -788,6 +788,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "dv-dupes"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "dv-cache",
+ "dv-scan",
+ "tempfile",
+]
+
+[[package]]
 name = "dv-preview"
 version = "0.1.0"
 dependencies = [

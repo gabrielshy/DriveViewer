@@ -75,6 +75,14 @@ CREATE TABLE IF NOT EXISTS stars (
     starred_ns     INTEGER NOT NULL,
     PRIMARY KEY (drive_serial, rel_key)
 );
+CREATE TABLE IF NOT EXISTS hashes (
+    drive_serial   INTEGER NOT NULL,
+    rel_key        TEXT    NOT NULL,
+    size           INTEGER NOT NULL,
+    modified_ns    INTEGER NOT NULL,
+    hash           BLOB    NOT NULL,
+    PRIMARY KEY (drive_serial, rel_key)
+);
 ";
 
 /// Bumped whenever cached thumbnails made by older code are wrong in a way size and mtime
@@ -290,6 +298,55 @@ impl Cache {
         }
         Ok(out)
     }
+
+    /// The cached head-and-tail hash, only when the stored size and modified time match.
+    pub fn hash_lookup(
+        &self,
+        serial: u32,
+        rel_path: &Path,
+        size: u64,
+        modified: SystemTime,
+    ) -> Result<Option<[u8; 32]>, CacheError> {
+        let row: Option<(i64, i64, Vec<u8>)> = self
+            .db
+            .query_row(
+                "SELECT size, modified_ns, hash FROM hashes WHERE drive_serial = ?1 AND rel_key = ?2",
+                params![serial as i64, path_key(rel_path)],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+        let Some((s, m, blob)) = row else {
+            return Ok(None);
+        };
+        if s != size as i64 || m != ns(modified) {
+            return Ok(None);
+        }
+        Ok(<[u8; 32]>::try_from(blob.as_slice()).ok())
+    }
+
+    pub fn hash_store(
+        &mut self,
+        serial: u32,
+        rel_path: &Path,
+        size: u64,
+        modified: SystemTime,
+        hash: [u8; 32],
+    ) -> Result<(), CacheError> {
+        self.db.execute(
+            "INSERT INTO hashes (drive_serial, rel_key, size, modified_ns, hash)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(drive_serial, rel_key) DO UPDATE SET
+               size = excluded.size, modified_ns = excluded.modified_ns, hash = excluded.hash",
+            params![
+                serial as i64,
+                path_key(rel_path),
+                size as i64,
+                ns(modified),
+                &hash[..]
+            ],
+        )?;
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -496,6 +553,39 @@ mod tests {
         cache.set_star(7, Path::new("GYM\\A.JPG"), false).unwrap();
         assert_eq!(cache.star_count(7).unwrap(), 1);
         assert_eq!(cache.all_stars().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn hash_round_trip_and_invalidation() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cache = Cache::open(dir.path()).unwrap();
+        let t = UNIX_EPOCH + Duration::from_secs(1000);
+        let p = Path::new("Trip\\A.ARW");
+        assert_eq!(cache.hash_lookup(7, p, 10, t).unwrap(), None);
+        cache.hash_store(7, p, 10, t, [9u8; 32]).unwrap();
+        assert_eq!(cache.hash_lookup(7, p, 10, t).unwrap(), Some([9u8; 32]));
+        assert_eq!(
+            cache
+                .hash_lookup(7, Path::new("trip/a.arw"), 10, t)
+                .unwrap(),
+            Some([9u8; 32]),
+            "case-insensitive key"
+        );
+        assert_eq!(
+            cache.hash_lookup(7, p, 11, t).unwrap(),
+            None,
+            "size changed"
+        );
+        assert_eq!(
+            cache
+                .hash_lookup(7, p, 10, t + Duration::from_secs(1))
+                .unwrap(),
+            None,
+            "mtime changed"
+        );
+        assert_eq!(cache.hash_lookup(8, p, 10, t).unwrap(), None, "other drive");
+        cache.hash_store(7, p, 11, t, [3u8; 32]).unwrap();
+        assert_eq!(cache.hash_lookup(7, p, 11, t).unwrap(), Some([3u8; 32]));
     }
 
     #[test]
