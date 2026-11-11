@@ -121,7 +121,7 @@ fn reclaim_lists_the_duplicate() {
     assert!(rt.find("dup-0").is_some());
     assert!(text_present(&rt, "DSC06.ARW"));
     assert!(text_present(&rt, "same name and size"));
-    assert!(text_present(&rt, "Client Work / 2026.10.24 Dance Night"));
+    assert!(text_present(&rt, "Client Work / Dance Night"));
     assert!(text_present(&rt, "Dump / 2026"));
     assert_eq!(keys_with(&rt, "open-").len(), 2, "one Open per copy");
 }

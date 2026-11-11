@@ -47,6 +47,8 @@ pub struct Palette {
     /// The Storage treemap's dump-day cells that match a project: amber-tinted fill and outline.
     pub dump_fill: Color,
     pub dump_outline: Color,
+    /// Dark cell fills of the Storage treemap, cycled by column index.
+    pub treemap: [Color; 6],
 }
 
 pub fn palette() -> &'static Palette {
@@ -68,6 +70,10 @@ pub fn palette() -> &'static Palette {
         overlay: c("#161616").alpha(0.72),
         dump_fill: c("#4A4038"),
         dump_outline: c("#7A5A2A"),
+        treemap: [
+            "#3A3A3A", "#343838", "#363A40", "#3A3436", "#2F3238", "#333333",
+        ]
+        .map(c),
     })
 }
 
@@ -116,8 +122,14 @@ mod tests {
             p.accent_border,
             p.dump_fill,
             p.dump_outline,
-        ] {
+        ]
+        .into_iter()
+        .chain(p.treemap)
+        {
             assert_eq!(c.a, 1.0);
+        }
+        for c in p.treemap {
+            assert!(p.text.luminance() > c.luminance() * 4.0);
         }
         assert!(p.text.luminance() > p.bg.luminance());
         assert!(p.muted.luminance() > p.border.luminance());

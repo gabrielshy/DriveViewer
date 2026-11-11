@@ -1214,8 +1214,13 @@ fn log_hashing_complete(s: &State, serial: u32) {
     let verified = m.groups.iter().filter(|g| g.verified);
     let groups = verified.clone().count();
     let bytes: u64 = verified.map(|g| g.reclaimable()).sum();
+    let letter = s
+        .drives
+        .iter()
+        .find(|d| d.drive.serial == serial)
+        .map_or('?', |d| d.drive.letter);
     eprintln!(
-        "dv: hashing complete in {} ms: {groups} verified groups, {bytes} recoverable",
+        "dv: hashing complete in {} ms: {groups} verified groups, {bytes} recoverable on {letter}:",
         run.started.elapsed().as_millis()
     );
 }

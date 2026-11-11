@@ -14,6 +14,7 @@ use crate::state::{ScanStatus, State, open_project, open_storage, run_compare};
 use crate::storage::{HkKind, StorageModel, TreemapCell};
 use crate::theme::{self, RADIUS_CARD, RADIUS_CONTROL, palette};
 
+use super::card::display_name_str;
 use super::project::{find_project, path_id};
 
 /// Height of the treemap.
@@ -60,7 +61,7 @@ fn place(rel: &Path) -> String {
     match comps.len() {
         0 | 1 => "Drive root".to_string(),
         2 => comps[0].clone(),
-        _ => format!("{} / {}", comps[0], comps[1]),
+        _ => format!("{} / {}", comps[0], display_name_str(&comps[1])),
     }
 }
 
@@ -254,7 +255,7 @@ pub fn storage(s: &State) -> El {
 /// Columns are top-level folders sized by bytes; cells are their projects.
 fn treemap(s: &State, m: &StorageModel, t: &Tree) -> El {
     let p = palette();
-    let grays = theme::bar_grays();
+    let grays = p.treemap;
     let serial = m.serial;
     let map_width = rune::memo::layout_size("treemap").map(|[w, _]| w);
     let mut map = row().key("treemap").w_full().h(TREEMAP_HEIGHT).gap(2.0);
@@ -272,10 +273,7 @@ fn treemap(s: &State, m: &StorageModel, t: &Tree) -> El {
             .gap(2.0);
         for cell in &column.cells {
             let whole = column.share * cell.share;
-            let name = cell
-                .project
-                .clone()
-                .unwrap_or_else(|| "Loose files".to_string());
+            let name = display_name_str(cell.project.as_deref().unwrap_or("Loose files"));
             let mut e = col()
                 .key(cell_key(serial, cell))
                 .grow(cell.share)
@@ -383,7 +381,7 @@ fn swatch(fill: rune::Color, outline: Option<rune::Color>) -> El {
 
 fn legend() -> El {
     let p = palette();
-    let grays = theme::bar_grays();
+    let grays = p.treemap;
     row()
         .key("treemap-legend")
         .gap(8.0)
@@ -412,6 +410,7 @@ fn largest_card(m: &StorageModel) -> El {
         return c.child(note("No projects yet."));
     }
     for (i, (name, path, bytes)) in m.largest.iter().enumerate() {
+        let name = &display_name_str(name);
         let frac = *bytes as f32 / max as f32;
         let path = path.clone();
         c = c.child(
@@ -473,7 +472,7 @@ fn overlap_card(m: &StorageModel, root: &Path, online: bool) -> El {
             format!("overlap-{serial:08X}-{d}-{i}")
         };
         let mut line2 = row().w_full().gap(12.0).center_y().child(
-            text(o.project_name.clone())
+            text(display_name_str(&o.project_name))
                 .font(theme::UI)
                 .color(p.text2)
                 .truncate()

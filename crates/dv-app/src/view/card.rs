@@ -23,6 +23,25 @@ pub fn display_name(p: &Project) -> String {
     }
 }
 
+/// `display_name` for a bare project folder name: a leading date (digits with at least two `.`
+/// or `-` separators) followed by a space is dropped; anything else is unchanged.
+pub fn display_name_str(name: &str) -> String {
+    let prefix: String = name
+        .chars()
+        .take_while(|c| c.is_ascii_digit() || *c == '.' || *c == '-')
+        .collect();
+    let seps = prefix.chars().filter(|c| *c == '.' || *c == '-').count();
+    if seps < 2 {
+        return name.to_string();
+    }
+    let rest = name[prefix.len()..].trim();
+    if rest.is_empty() {
+        name.to_string()
+    } else {
+        rest.to_string()
+    }
+}
+
 pub fn card(s: &State, serial: u32, bucket_name: &str, p: &Project) -> El {
     let pal = palette();
     let st = &p.stats;
@@ -156,6 +175,15 @@ mod tests {
             stats: Stats::default(),
             files: Vec::new(),
         }
+    }
+
+    #[test]
+    fn display_name_str_drops_a_date_prefix() {
+        assert_eq!(display_name_str("2026.10.24 Dance Night"), "Dance Night");
+        assert_eq!(display_name_str("2026.8.9 Charlotte, NC"), "Charlotte, NC");
+        assert_eq!(display_name_str("2026-10-24"), "2026-10-24");
+        assert_eq!(display_name_str("MetroPowerlifting"), "MetroPowerlifting");
+        assert_eq!(display_name_str("Dance Night"), "Dance Night");
     }
 
     #[test]
