@@ -6,3 +6,4 @@ target/
 .impeccable/
 # Written by tests/acceptance/project-stars.ps1 with the drive serial it resolves.
 tests/acceptance/project-stars.json
+.frugal-fable/
