@@ -1,9 +1,9 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant};
 
-use dv_cache::Cache;
+use dv_cache::{Cache, path_key};
 use dv_drives::{Drive, DriveEvent};
 use dv_scan::{
     Bucket, Date, FileEntry, FileKind, PICKS, Progress, Project, ScanMsg, Stats, Tree,
@@ -11,7 +11,13 @@ use dv_scan::{
 };
 use rune::{Image, ImageCache, Tx, Waker};
 
+use crate::cache_ops::{CacheCmd, CacheOps, StarsMsg};
+use crate::info::{self, InfoMsg};
 use crate::previews::{Pipeline, PreviewJob, PreviewMsg, Tier};
+use crate::project::{ProjectModel, View, carry_shown, group_files, shot_range, show_more};
+
+/// Demand-requested tiles kept in `thumbs` beyond the picks; older ones are evicted first.
+pub const DEMAND_CAP: usize = 600;
 
 /// Preview worker threads: one per logical core, clamped to 4..=16. JPGs stream through a
 /// 256 KiB buffer and a ~1.5 MB scaled output, so 16 workers cost about 2 MB each, far under
@@ -48,6 +54,20 @@ pub struct DriveView {
     pub scan_gen: u32,
 }
 
+/// One starred file found in a drive tree, with the project that holds it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StarredEntry {
+    pub serial: u32,
+    /// The file's path relative to the drive root, in the tree's own case.
+    pub rel_path: PathBuf,
+    pub file: FileEntry,
+    pub bucket: String,
+    /// The project's display name (date prefix dropped).
+    pub project_name: String,
+    /// The project's path relative to the drive root.
+    pub project_rel: PathBuf,
+}
+
 #[derive(Default)]
 pub struct State {
     pub drives: Vec<DriveView>,
@@ -55,10 +75,31 @@ pub struct State {
     pub picks: HashMap<(u32, PathBuf), Vec<PathBuf>>,
     /// Tile state per `(serial, rel_path)`.
     pub thumbs: HashMap<(u32, PathBuf), ThumbState>,
-    /// Starred files by rel_path. Empty until Milestone 3.
-    pub stars: HashSet<PathBuf>,
+    /// Starred files per drive serial, as `dv_cache::path_key` strings (case-insensitive).
+    pub stars: HashMap<u32, HashSet<String>>,
+    /// `stars` resolved against the drive trees, in tree order (bucket, project, file), for
+    /// every drive with a tree. Rebuilt by `resolve_starred` on a toggle, a stars reply and a
+    /// scan's `Done`, so no frame walks a whole tree. Views show the connected drives' entries.
+    pub starred_files: Vec<StarredEntry>,
+    /// The latest `LoadStars` sequence number sent per serial; a reply with another is stale.
+    stars_seq: HashMap<u32, u64>,
+    /// Serials whose latest `LoadStars` has no reply yet, with that request's sequence number.
+    /// A toggle meanwhile asks again, so the reply that wins was read after the write.
+    stars_inflight: HashMap<u32, u64>,
+    /// Which screen is showing.
+    pub view: View,
+    /// The open project, while `view` is `Project`.
+    pub project: Option<ProjectModel>,
+    /// Project info replies; `itx` is `None` in tests, so no info worker is spawned there.
+    irx: Option<Receiver<InfoMsg>>,
+    itx: Option<Sender<InfoMsg>>,
+    /// Keys `request_tiles` added to `thumbs`, oldest first, for the `DEMAND_CAP` eviction.
+    demand_order: VecDeque<(u32, PathBuf)>,
     rx: Option<Receiver<(u32, u32, ScanMsg)>>,
     prx: Option<Receiver<PreviewMsg>>,
+    srx: Option<Receiver<StarsMsg>>,
+    /// The cache-writer thread: every star read and write goes through it.
+    cache_ops: Option<CacheOps>,
     drx: Option<Receiver<DriveEvent>>,
     watcher: Option<dv_drives::WatchHandle>,
     /// Shared scan channel and waker, set by `setup`; `None` in tests that never ran it.
@@ -68,9 +109,14 @@ pub struct State {
     images: Option<ImageCache>,
     /// When `plan_previews` last ran, for the `DV_TIMING` video pick line.
     picks_planned_at: Option<Instant>,
+    /// `DV_TIMING` only: when `open_project` last ran, until its first Demand tile lands.
+    project_opened_at: Option<Instant>,
     /// Test-only: every preview result in arrival order, planned or not.
     #[cfg(test)]
     pub(crate) preview_order: Vec<PathBuf>,
+    /// Test-only: every cache command `State` meant to send, in order, cache thread or not.
+    #[cfg(test)]
+    pub(crate) cache_cmds: Vec<CacheCmd>,
 }
 
 impl State {
@@ -79,6 +125,26 @@ impl State {
             Some(ThumbState::Ready(img)) => Some(img),
             _ => None,
         }
+    }
+
+    pub fn is_starred(&self, serial: u32, rel_path: &Path) -> bool {
+        self.stars
+            .get(&serial)
+            .is_some_and(|set| set.contains(&path_key(rel_path)))
+    }
+
+    /// True when the drive with `serial` is known and not disconnected.
+    pub fn is_connected(&self, serial: u32) -> bool {
+        self.drives
+            .iter()
+            .any(|d| d.drive.serial == serial && d.status != ScanStatus::Disconnected)
+    }
+
+    /// The starred files on connected drives: what the Starred screen lists and the rail counts.
+    pub fn visible_starred(&self) -> impl Iterator<Item = &StarredEntry> {
+        self.starred_files
+            .iter()
+            .filter(|e| self.is_connected(e.serial))
     }
 
     pub fn total_files(&self) -> u64 {
@@ -94,22 +160,39 @@ impl State {
     }
 }
 
+/// The cache directory every cache user shares: `DV_CACHE_DIR` when set (acceptance runs point
+/// it at a temp folder so they never touch the user's stars or previews), else
+/// `Cache::default_dir()`, else a temp folder.
+pub fn cache_dir() -> PathBuf {
+    if let Some(dir) = std::env::var_os("DV_CACHE_DIR").filter(|d| !d.is_empty()) {
+        return PathBuf::from(dir);
+    }
+    Cache::default_dir().unwrap_or_else(|| {
+        eprintln!("dv: no local data directory; previews will not be cached");
+        std::env::temp_dir().join("DriveViewer")
+    })
+}
+
 /// Runs once, before the first frame. Lists drives and starts one scan per drive. Messages
 /// carry the drive's serial so one channel serves every scan.
 pub fn setup(s: &mut State, wake: Waker) {
     s.images = Some(ImageCache::new(wake.clone()));
     let (ptx, prx) = mpsc::channel::<PreviewMsg>();
     s.prx = Some(prx);
-    let cache_dir = Cache::default_dir().unwrap_or_else(|| {
-        eprintln!("dv: no local data directory; previews will not be cached");
-        std::env::temp_dir().join("DriveViewer")
-    });
+    let cache_dir = cache_dir();
     s.pipeline = Some(Pipeline::start(
-        cache_dir,
+        cache_dir.clone(),
         preview_workers(),
         ptx,
         wake.clone(),
     ));
+    let (stx, srx) = mpsc::channel::<StarsMsg>();
+    s.srx = Some(srx);
+    s.cache_ops = Some(CacheOps::start(cache_dir, stx, wake.clone()));
+    let (itx, irx) = mpsc::channel::<InfoMsg>();
+    s.itx = Some(itx);
+    s.irx = Some(irx);
+    s.wake = Some(wake.clone());
     // A scene (e.g. fixture) already populated the state; skip real drive enumeration.
     if !s.drives.is_empty() {
         return;
@@ -117,7 +200,6 @@ pub fn setup(s: &mut State, wake: Waker) {
     let (tx, rx) = mpsc::channel::<(u32, u32, ScanMsg)>();
     s.rx = Some(rx);
     s.scan_tx = Some(tx);
-    s.wake = Some(wake.clone());
     let initial = dv_drives::candidates();
     for drive in initial.iter().cloned() {
         let serial = drive.serial;
@@ -129,6 +211,7 @@ pub fn setup(s: &mut State, wake: Waker) {
             status: ScanStatus::Scanning,
             scan_gen: 0,
         });
+        load_stars(s, serial);
         start_scan(s, serial, root);
     }
     let (dtx, drx) = mpsc::channel::<DriveEvent>();
@@ -222,6 +305,8 @@ pub fn apply_drive(s: &mut State, e: DriveEvent) -> bool {
             log_drive_event("arrived", letter, serial);
             s.picks.retain(|(ser, _), _| *ser != serial);
             s.thumbs.retain(|(ser, _), _| *ser != serial);
+            s.demand_order.retain(|(ser, _)| *ser != serial);
+            load_stars(s, serial);
             start_scan(s, serial, root);
             true
         }
@@ -233,6 +318,8 @@ pub fn apply_drive(s: &mut State, e: DriveEvent) -> bool {
                 return false;
             }
             log_drive_event("removed", v.drive.letter, serial);
+            // An open project on this drive stays open: its header says Disconnected and the
+            // tiles already in `thumbs` keep drawing.
             v.status = ScanStatus::Disconnected;
             if let Some(p) = s.pipeline.as_ref() {
                 p.cancel(serial);
@@ -282,9 +369,162 @@ pub fn apply_gen(s: &mut State, serial: u32, generation: u32, msg: ScanMsg) -> b
         ScanMsg::Failed(e) => view.status = ScanStatus::Failed(e),
     }
     if plan {
+        resolve_starred(s);
         plan_previews(s, serial);
+        rebuild_project(s, serial);
+        drop_failed_visible(s, serial);
+        refresh_visible_tiles(s, serial);
     }
     true
+}
+
+/// After a scan's `Done`: when the open project is on `serial`, finds it again in the new tree
+/// by its drive-relative path (the letter may have changed) and regroups it, keeping each
+/// group's paging. A project that is gone closes the screen.
+fn rebuild_project(s: &mut State, serial: u32) {
+    let Some(rel) = s
+        .project
+        .as_ref()
+        .filter(|p| p.serial == serial)
+        .map(|p| p.rel.clone())
+    else {
+        return;
+    };
+    let Some(tree) = s
+        .drives
+        .iter()
+        .find(|d| d.drive.serial == serial)
+        .and_then(|d| d.tree.as_ref())
+    else {
+        return;
+    };
+    let root = tree.root.clone();
+    let found = tree.buckets.iter().find_map(|b| {
+        b.projects
+            .iter()
+            .find(|p| p.path.strip_prefix(&root).is_ok_and(|r| r == rel))
+            .map(|p| (b.name.clone(), p))
+    });
+    let Some((bucket, project)) = found else {
+        close_project(s);
+        return;
+    };
+    let mut groups = group_files(&root, project);
+    let samples = info::pick_samples(&project.files);
+    let path = project.path.clone();
+    let name = project.name.clone();
+    let range = shot_range(&project.files);
+    let Some(m) = s.project.as_mut() else {
+        return;
+    };
+    carry_shown(&m.groups, &mut groups);
+    m.groups = groups;
+    m.path = path.clone();
+    m.name = name;
+    m.bucket = bucket;
+    m.range = range;
+    let respawn = m.info.is_none();
+    s.view = View::Project { serial, path };
+    if respawn {
+        spawn_info(s, serial, root, rel, samples);
+    }
+}
+
+/// Asks again for the tiles on screen for `serial`: the open project's shown slices and its
+/// starred files, and on the Starred screen the drive's starred files. Files with a tile state
+/// already are skipped by `request_tiles`, so this only fills gaps (after a re-arrival cleared
+/// the drive's tiles, or a stars reply added files).
+fn refresh_visible_tiles(s: &mut State, serial: u32) {
+    let Some(root) = drive_root(s, serial) else {
+        return;
+    };
+    let mut files: Vec<FileEntry> = Vec::new();
+    if let Some(p) = s.project.as_ref().filter(|p| p.serial == serial) {
+        files.extend(shown_files(p).cloned());
+        files.extend(
+            s.starred_files
+                .iter()
+                .filter(|e| e.serial == serial && e.project_rel == p.rel)
+                .map(|e| e.file.clone()),
+        );
+    }
+    if s.view == View::Starred {
+        files.extend(
+            s.starred_files
+                .iter()
+                .filter(|e| e.serial == serial)
+                .map(|e| e.file.clone()),
+        );
+    }
+    if !files.is_empty() {
+        request_tiles(s, serial, &root, &files);
+    }
+}
+
+/// Forgets `Failed` tiles of the drive's shown and starred files, so the next request retries
+/// them (they failed against a stale root while a rescan ran).
+fn drop_failed_visible(s: &mut State, serial: u32) {
+    let mut rels: Vec<PathBuf> = Vec::new();
+    if let Some(p) = s.project.as_ref().filter(|p| p.serial == serial) {
+        rels.extend(shown_files(p).map(|f| f.rel_path.clone()));
+    }
+    rels.extend(
+        s.starred_files
+            .iter()
+            .filter(|e| e.serial == serial)
+            .map(|e| e.rel_path.clone()),
+    );
+    for r in rels {
+        let key = (serial, r);
+        if matches!(s.thumbs.get(&key), Some(ThumbState::Failed)) {
+            s.demand_order.retain(|k| *k != key);
+            s.thumbs.remove(&key);
+        }
+    }
+}
+
+/// Rebuilds `starred_files` from `stars` and the drive trees: one pass over each tree with
+/// stars, in tree order.
+pub fn resolve_starred(s: &mut State) {
+    let mut out = Vec::new();
+    for d in &s.drives {
+        let serial = d.drive.serial;
+        let (Some(tree), Some(set)) = (d.tree.as_ref(), s.stars.get(&serial)) else {
+            continue;
+        };
+        if set.is_empty() {
+            continue;
+        }
+        for b in &tree.buckets {
+            for pr in &b.projects {
+                let mut name = None;
+                for f in &pr.files {
+                    if !set.contains(&path_key(&f.rel_path)) {
+                        continue;
+                    }
+                    let project_name = name
+                        .get_or_insert_with(|| crate::view::card::display_name(pr))
+                        .clone();
+                    out.push(StarredEntry {
+                        serial,
+                        rel_path: f.rel_path.clone(),
+                        file: f.clone(),
+                        bucket: b.name.clone(),
+                        project_name,
+                        project_rel: project_rel(&tree.root, &pr.path),
+                    });
+                }
+            }
+        }
+    }
+    s.starred_files = out;
+}
+
+/// A project's path relative to the drive root (the path itself when it is not under it).
+fn project_rel(root: &Path, path: &Path) -> PathBuf {
+    path.strip_prefix(root)
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|_| path.to_path_buf())
 }
 
 /// Decide what to preview for a drive whose tree just arrived: six picks per project, queued
@@ -304,7 +544,8 @@ pub fn plan_previews(s: &mut State, serial: u32) {
 
     for bucket in &tree.buckets {
         for project in &bucket.projects {
-            let picked = contact_sheet_picks(&project.files, &s.stars, PICKS);
+            let starred = starred_paths_for_project(s, serial, project);
+            let picked = contact_sheet_picks(&project.files, &starred, PICKS);
             let picked_paths: HashSet<PathBuf> =
                 picked.iter().map(|f| f.rel_path.clone()).collect();
             for f in &picked {
@@ -315,6 +556,11 @@ pub fn plan_previews(s: &mut State, serial: u32) {
                 });
                 pending.push(f.rel_path.clone());
             }
+            log_picks(
+                &bucket.name,
+                &project.name,
+                picked.iter().map(|f| &f.rel_path),
+            );
             picks_by_project.push((
                 (serial, project.path.clone()),
                 picked
@@ -362,6 +608,559 @@ pub fn plan_previews(s: &mut State, serial: u32) {
     }
 }
 
+/// `DV_TIMING` only: one project's ordered picks, so an outside script can check that starred
+/// files lead the contact sheet.
+fn log_picks<'a>(bucket: &str, name: &str, picks: impl Iterator<Item = &'a PathBuf>) {
+    if std::env::var_os("DV_TIMING").is_some() {
+        let list: Vec<String> = picks.map(|p| p.display().to_string()).collect();
+        eprintln!("dv: picks {bucket}/{name}: {}", list.join(", "));
+    }
+}
+
+/// Sends `cmd` to the cache thread (dropped when there is none, as in tests).
+fn send_cache(s: &mut State, cmd: CacheCmd) {
+    #[cfg(test)]
+    s.cache_cmds.push(cmd.clone());
+    if let Some(ops) = s.cache_ops.as_ref() {
+        ops.send(cmd);
+    }
+}
+
+/// Asks the cache thread for a drive's stars under a new sequence number; `apply_stars`
+/// installs only the reply to the latest one.
+fn load_stars(s: &mut State, serial: u32) {
+    let seq = s.stars_seq.entry(serial).or_insert(0);
+    *seq += 1;
+    let seq = *seq;
+    s.stars_inflight.insert(serial, seq);
+    send_cache(s, CacheCmd::LoadStars { serial, seq });
+}
+
+/// The project's starred files in the tree's own case, for `contact_sheet_picks`.
+fn starred_paths_for_project(s: &State, serial: u32, project: &Project) -> HashSet<PathBuf> {
+    let Some(set) = s.stars.get(&serial).filter(|set| !set.is_empty()) else {
+        return HashSet::new();
+    };
+    project
+        .files
+        .iter()
+        .filter(|f| set.contains(&path_key(&f.rel_path)))
+        .map(|f| f.rel_path.clone())
+        .collect()
+}
+
+/// Stars or unstars one file, saves it on the cache thread and re-picks the project that holds
+/// it: a newly picked file is marked `Pending` (a `Ready` tile stays) and queued as Demand.
+/// The owning project is the one whose drive-relative path is the longest prefix of
+/// `rel_path`. False for an unknown serial.
+pub fn toggle_star(s: &mut State, serial: u32, rel_path: &Path) -> bool {
+    let Some(view) = s.drives.iter().find(|d| d.drive.serial == serial) else {
+        return false;
+    };
+    let owner = view.tree.as_ref().and_then(|t| owner_project(t, rel_path));
+    toggle(s, serial, owner.as_deref(), rel_path)
+}
+
+/// `toggle_star` when the caller knows the owning project (`project_rel`, relative to the
+/// drive root), as the Project and Starred screens do.
+pub fn toggle_star_in(s: &mut State, serial: u32, project_rel: &Path, rel_path: &Path) -> bool {
+    if !s.drives.iter().any(|d| d.drive.serial == serial) {
+        return false;
+    }
+    toggle(s, serial, Some(project_rel), rel_path)
+}
+
+/// The drive-relative path of the project holding `rel_path`: the longest project path that
+/// is a prefix of it, compared case-insensitively.
+fn owner_project(tree: &Tree, rel_path: &Path) -> Option<PathBuf> {
+    let key = path_key(rel_path);
+    tree.buckets
+        .iter()
+        .flat_map(|b| &b.projects)
+        .map(|p| project_rel(&tree.root, &p.path))
+        .filter(|rel| {
+            let pk = path_key(rel);
+            key.len() > pk.len() && key.starts_with(&pk) && key[pk.len()..].starts_with('\\')
+        })
+        .max_by_key(|rel| rel.as_os_str().len())
+}
+
+fn toggle(s: &mut State, serial: u32, owner: Option<&Path>, rel_path: &Path) -> bool {
+    let key = path_key(rel_path);
+    let set = s.stars.entry(serial).or_default();
+    let on = !set.contains(&key);
+    if on {
+        set.insert(key.clone());
+    } else {
+        set.remove(&key);
+    }
+    send_cache(
+        s,
+        CacheCmd::SetStar {
+            serial,
+            rel_path: rel_path.to_path_buf(),
+            on,
+        },
+    );
+    // A load in flight was read before this write and would undo it: ask again under a new
+    // sequence number, so the stale reply is dropped. The cache thread runs commands in
+    // order, so the new reply includes the write.
+    if s.stars_inflight.contains_key(&serial) {
+        load_stars(s, serial);
+    }
+    if let Some(owner) = owner {
+        replan_picks(s, serial, Some(owner));
+    }
+    if !update_starred_entry(s, serial, owner, rel_path, on) {
+        resolve_starred(s);
+    }
+    true
+}
+
+/// Applies one star change to `starred_files` without walking the trees: removes the entry, or
+/// inserts it at its tree-order position (found through the owning project). False when the
+/// owner or file cannot be found, so the caller does a full rebuild.
+fn update_starred_entry(
+    s: &mut State,
+    serial: u32,
+    owner: Option<&Path>,
+    rel_path: &Path,
+    on: bool,
+) -> bool {
+    let key = path_key(rel_path);
+    if !on {
+        s.starred_files
+            .retain(|e| !(e.serial == serial && path_key(&e.rel_path) == key));
+        return true;
+    }
+    let Some(owner) = owner else {
+        return false;
+    };
+    // (bucket, project) index of a project by its drive-relative path, per drive.
+    let locate = |s: &State, serial: u32, rel: &Path| -> Option<(usize, usize)> {
+        let tree = s
+            .drives
+            .iter()
+            .find(|d| d.drive.serial == serial)?
+            .tree
+            .as_ref()?;
+        tree.buckets.iter().enumerate().find_map(|(bi, b)| {
+            b.projects
+                .iter()
+                .position(|p| project_rel(&tree.root, &p.path) == rel)
+                .map(|pi| (bi, pi))
+        })
+    };
+    let Some(di) = s.drives.iter().position(|d| d.drive.serial == serial) else {
+        return false;
+    };
+    let Some((bi, pi)) = locate(s, serial, owner) else {
+        return false;
+    };
+    let Some(tree) = s.drives[di].tree.as_ref() else {
+        return false;
+    };
+    let bucket = &tree.buckets[bi];
+    let project = &bucket.projects[pi];
+    let Some(fi) = project
+        .files
+        .iter()
+        .position(|f| path_key(&f.rel_path) == key)
+    else {
+        return false;
+    };
+    let entry = StarredEntry {
+        serial,
+        rel_path: project.files[fi].rel_path.clone(),
+        file: project.files[fi].clone(),
+        bucket: bucket.name.clone(),
+        project_name: crate::view::card::display_name(project),
+        project_rel: project_rel(&tree.root, &project.path),
+    };
+    if s.starred_files
+        .iter()
+        .any(|e| e.serial == serial && path_key(&e.rel_path) == key)
+    {
+        return true;
+    }
+    let mut at = s.starred_files.len();
+    for (i, e) in s.starred_files.iter().enumerate() {
+        let Some(edi) = s.drives.iter().position(|d| d.drive.serial == e.serial) else {
+            continue;
+        };
+        let after = if edi != di {
+            edi > di
+        } else if e.project_rel == entry.project_rel {
+            let efi = project
+                .files
+                .iter()
+                .position(|f| f.rel_path == e.rel_path)
+                .unwrap_or(0);
+            efi > fi
+        } else {
+            match locate(s, e.serial, &e.project_rel) {
+                Some(pos) => pos > (bi, pi),
+                None => false,
+            }
+        };
+        if after {
+            at = i;
+            break;
+        }
+    }
+    s.starred_files.insert(at, entry);
+    true
+}
+
+/// The cache thread's stars for one drive: installs them and, when the drive's scan is `Done`,
+/// re-picks its projects. During a rescan the kept tree is stale, so the set only waits for
+/// the `plan_previews` that follows `Done`. A reply to any but the latest `LoadStars` for the
+/// drive is stale and dropped (false). True when the set, picks or tiles changed.
+pub fn apply_stars(s: &mut State, msg: StarsMsg) -> bool {
+    match msg {
+        StarsMsg::Loaded { serial, seq, stars } => {
+            if s.stars_seq.get(&serial) != Some(&seq) {
+                return false;
+            }
+            s.stars_inflight.remove(&serial);
+            let set: HashSet<String> = stars.iter().map(|p| path_key(p)).collect();
+            let set_changed = s
+                .stars
+                .get(&serial)
+                .map_or(!set.is_empty(), |old| *old != set);
+            s.stars.insert(serial, set);
+            let done = s
+                .drives
+                .iter()
+                .any(|d| d.drive.serial == serial && d.status == ScanStatus::Done);
+            let replan_changed = done && replan_picks(s, serial, None);
+            let changed = set_changed || replan_changed;
+            if changed {
+                resolve_starred(s);
+                refresh_visible_tiles(s, serial);
+            }
+            changed
+        }
+    }
+}
+
+/// Recomputes picks for the drive's projects (only the one at drive-relative path `only`,
+/// when given). When the drive's scan is `Done`, files that join the picks become `Pending`
+/// unless already `Ready`, and are submitted as Demand jobs; otherwise (disconnected, or a
+/// rescan with the old tree) only the picks change. True when any picks or tiles changed.
+fn replan_picks(s: &mut State, serial: u32, only: Option<&Path>) -> bool {
+    let Some(view) = s.drives.iter().find(|d| d.drive.serial == serial) else {
+        return false;
+    };
+    let done = view.status == ScanStatus::Done;
+    let Some(tree) = view.tree.as_ref() else {
+        return false;
+    };
+    let root = tree.root.clone();
+    let mut updates: Vec<((u32, PathBuf), Vec<FileEntry>)> = Vec::new();
+    for (bucket, project) in tree
+        .buckets
+        .iter()
+        .flat_map(|b| b.projects.iter().map(move |p| (b, p)))
+    {
+        if let Some(rel) = only
+            && project.path.strip_prefix(&root).ok() != Some(rel)
+        {
+            continue;
+        }
+        let starred = starred_paths_for_project(s, serial, project);
+        let picked: Vec<FileEntry> = contact_sheet_picks(&project.files, &starred, PICKS)
+            .into_iter()
+            .cloned()
+            .collect();
+        let key = (serial, project.path.clone());
+        if s.picks.get(&key).is_none_or(|old| {
+            old.len() != picked.len() || old.iter().zip(&picked).any(|(a, b)| *a != b.rel_path)
+        }) {
+            log_picks(
+                &bucket.name,
+                &project.name,
+                picked.iter().map(|f| &f.rel_path),
+            );
+        }
+        updates.push(((serial, project.path.clone()), picked));
+        if only.is_some() {
+            break;
+        }
+    }
+    let mut jobs = Vec::new();
+    let mut changed = false;
+    for (key, picked) in updates {
+        let old: HashSet<&PathBuf> = s
+            .picks
+            .get(&key)
+            .map(|v| v.iter().collect())
+            .unwrap_or_default();
+        for f in &picked {
+            if !done || old.contains(&f.rel_path) {
+                continue;
+            }
+            let tk = (serial, f.rel_path.clone());
+            match s.thumbs.get(&tk) {
+                Some(ThumbState::Ready(_)) => continue,
+                Some(ThumbState::Pending) => {}
+                _ => changed = true,
+            }
+            s.thumbs.insert(tk, ThumbState::Pending);
+            jobs.push(PreviewJob {
+                serial,
+                root: root.clone(),
+                entry: f.clone(),
+            });
+        }
+        let new: Vec<PathBuf> = picked.into_iter().map(|f| f.rel_path).collect();
+        if s.picks.get(&key) != Some(&new) {
+            changed = true;
+            s.picks.insert(key, new);
+        }
+    }
+    if !jobs.is_empty()
+        && let Some(p) = s.pipeline.as_ref()
+    {
+        p.submit(Tier::Demand, jobs);
+    }
+    changed
+}
+
+/// Opens the Project screen for the project at `path` (absolute, as in the tree) on the drive
+/// with `serial`: groups its files, asks Demand tiles for each group's shown slice and every
+/// starred file, and starts the info worker. A disconnected drive still opens, with no new
+/// requests. False for an unknown drive or project.
+pub fn open_project(s: &mut State, serial: u32, path: &Path) -> bool {
+    let Some(view) = s.drives.iter().find(|d| d.drive.serial == serial) else {
+        return false;
+    };
+    let connected = view.status != ScanStatus::Disconnected;
+    let Some(tree) = view.tree.as_ref() else {
+        return false;
+    };
+    let Some((bucket, project)) = tree
+        .buckets
+        .iter()
+        .find_map(|b| b.projects.iter().find(|p| p.path == path).map(|p| (b, p)))
+    else {
+        return false;
+    };
+    let root = tree.root.clone();
+    let groups = group_files(&root, project);
+    let mut wanted: Vec<FileEntry> = groups
+        .iter()
+        .flat_map(|g| g.files[..g.shown].iter().cloned())
+        .collect();
+    // Starred files are requested even when they fall beyond the shown slices.
+    if let Some(set) = s.stars.get(&serial) {
+        wanted.extend(
+            project
+                .files
+                .iter()
+                .filter(|f| set.contains(&path_key(&f.rel_path)))
+                .cloned(),
+        );
+    }
+    let samples = info::pick_samples(&project.files);
+    let rel = project_rel(&root, path);
+    let (p_bucket, p_name) = (bucket.name.clone(), project.name.clone());
+    let model = ProjectModel {
+        serial,
+        rel: rel.clone(),
+        path: path.to_path_buf(),
+        name: project.name.clone(),
+        bucket: bucket.name.clone(),
+        groups,
+        info: None,
+        range: shot_range(&project.files),
+    };
+    s.view = View::Project {
+        serial,
+        path: path.to_path_buf(),
+    };
+    s.project = Some(model);
+    let requested = request_tiles(s, serial, &root, &wanted);
+    if std::env::var_os("DV_TIMING").is_some() {
+        // Nothing requested (every tile already known): no first tile to wait for.
+        s.project_opened_at = (requested > 0).then(Instant::now);
+        eprintln!(
+            "dv: project opened {}/{} with {requested} demand tiles requested",
+            p_bucket, p_name
+        );
+    }
+    if connected {
+        spawn_info(s, serial, root, rel, samples);
+    }
+    true
+}
+
+fn spawn_info(s: &State, serial: u32, root: PathBuf, rel: PathBuf, samples: info::Samples) {
+    if let (Some(tx), Some(wake)) = (s.itx.clone(), s.wake.clone())
+        && let Err(e) = info::spawn(serial, root, rel, samples, tx, wake)
+    {
+        eprintln!("dv: could not start the project info worker: {e}");
+    }
+}
+
+/// Back to the Library. Tiles stay in `thumbs` for a quick reopen.
+pub fn close_project(s: &mut State) {
+    s.view = View::Library;
+    s.project = None;
+}
+
+/// Shows the next page of the open project's group `group_index` and asks for its tiles.
+/// False when nothing new is shown.
+pub fn show_more_in(s: &mut State, group_index: usize) -> bool {
+    let Some(p) = s.project.as_mut() else {
+        return false;
+    };
+    let serial = p.serial;
+    let Some(g) = p.groups.get_mut(group_index) else {
+        return false;
+    };
+    let before = g.shown;
+    show_more(g);
+    if g.shown == before {
+        return false;
+    }
+    let fresh = g.files[before..g.shown].to_vec();
+    if let Some(root) = drive_root(s, serial) {
+        request_tiles(s, serial, &root, &fresh);
+    }
+    true
+}
+
+/// Opens the Starred screen and asks for every starred file's tile on connected drives.
+pub fn open_starred(s: &mut State) {
+    s.view = View::Starred;
+    s.project = None;
+    let serials: Vec<u32> = s.drives.iter().map(|d| d.drive.serial).collect();
+    for serial in serials {
+        refresh_visible_tiles(s, serial);
+    }
+}
+
+/// The files the open project's groups show (`files[..shown]` of each group).
+fn shown_files(p: &ProjectModel) -> impl Iterator<Item = &FileEntry> {
+    p.groups.iter().flat_map(|g| g.files[..g.shown].iter())
+}
+
+/// Installs project info when it is for the open project. False otherwise.
+pub fn apply_info(s: &mut State, m: InfoMsg) -> bool {
+    match m {
+        InfoMsg::Ready { serial, rel, info } => match s.project.as_mut() {
+            Some(p) if p.serial == serial && p.rel == rel => {
+                p.info = Some(info);
+                true
+            }
+            _ => false,
+        },
+    }
+}
+
+/// The drive's root for reading files: the live letter while a rescan runs (the kept tree
+/// still carries the old letter), else the tree's root.
+fn drive_root(s: &State, serial: u32) -> Option<PathBuf> {
+    let d = s.drives.iter().find(|d| d.drive.serial == serial)?;
+    if d.status == ScanStatus::Scanning {
+        return Some(d.drive.root());
+    }
+    d.tree.as_ref().map(|t| t.root.clone())
+}
+
+/// Queues Demand jobs for the files with no tile state yet, marks them `Pending` and records
+/// them for the `DEMAND_CAP` eviction. Files already Pending, Ready or Failed are left alone
+/// (the pipeline would skip a queued duplicate anyway). Nothing happens while the drive is
+/// disconnected.
+fn request_tiles(s: &mut State, serial: u32, root: &Path, files: &[FileEntry]) -> usize {
+    let connected = s
+        .drives
+        .iter()
+        .any(|d| d.drive.serial == serial && d.status != ScanStatus::Disconnected);
+    if !connected {
+        return 0;
+    }
+    let mut jobs = Vec::new();
+    for f in files {
+        if f.kind == FileKind::Other {
+            continue;
+        }
+        let key = (serial, f.rel_path.clone());
+        if s.thumbs.contains_key(&key) {
+            continue;
+        }
+        s.thumbs.insert(key.clone(), ThumbState::Pending);
+        s.demand_order.push_back(key);
+        jobs.push(PreviewJob {
+            serial,
+            root: root.to_path_buf(),
+            entry: f.clone(),
+        });
+    }
+    evict_demand(s);
+    // Photos first, as for picks: a video can hold a worker for seconds.
+    jobs.sort_by_key(|j| j.entry.kind == FileKind::Video);
+    let n = jobs.len();
+    if !jobs.is_empty()
+        && let Some(p) = s.pipeline.as_ref()
+    {
+        p.submit(Tier::Demand, jobs);
+    }
+    n
+}
+
+/// Keys whose tiles are on screen or may be any moment, so `evict_demand` must keep them: every
+/// project's current picks, the open project's shown slices and every starred file of it (the
+/// starred strip), and, on the Starred screen, the starred files of connected drives.
+fn protected_keys(s: &State) -> HashSet<(u32, PathBuf)> {
+    let mut keep: HashSet<(u32, PathBuf)> = s
+        .picks
+        .iter()
+        .flat_map(|((serial, _), v)| v.iter().map(move |p| (*serial, p.clone())))
+        .collect();
+    if let Some(p) = s.project.as_ref() {
+        keep.extend(shown_files(p).map(|f| (p.serial, f.rel_path.clone())));
+        keep.extend(
+            s.starred_files
+                .iter()
+                .filter(|e| e.serial == p.serial && e.project_rel == p.rel)
+                .map(|e| (e.serial, e.rel_path.clone())),
+        );
+    }
+    if s.view == View::Starred {
+        keep.extend(s.visible_starred().map(|e| (e.serial, e.rel_path.clone())));
+    }
+    keep
+}
+
+/// Drops the oldest demand keys beyond `DEMAND_CAP` from `thumbs`. A protected key (see
+/// `protected_keys`) is never dropped: it moves to the back of the queue and stays tracked, so
+/// it can be evicted once it is off screen. When everything is protected `thumbs` may exceed
+/// the cap; the loop gives up after one full pass over the queue.
+fn evict_demand(s: &mut State) {
+    if s.demand_order.len() <= DEMAND_CAP {
+        return;
+    }
+    let keep = protected_keys(s);
+    let mut evict = Vec::new();
+    let mut budget = s.demand_order.len();
+    while s.demand_order.len() > DEMAND_CAP && budget > 0 {
+        budget -= 1;
+        let Some(key) = s.demand_order.pop_front() else {
+            break;
+        };
+        if keep.contains(&key) {
+            s.demand_order.push_back(key);
+        } else {
+            evict.push(key);
+        }
+    }
+    for key in evict {
+        s.thumbs.remove(&key);
+    }
+}
+
 /// Before every frame. Drains every waiting message; true when any arrived.
 pub fn poll(s: &mut State, _now: f64, _tx: &mut Tx) -> bool {
     drain(s)
@@ -379,6 +1178,18 @@ fn drain(s: &mut State) -> bool {
         let pending: Vec<DriveEvent> = drx.try_iter().collect();
         for e in pending {
             changed |= apply_drive(s, e);
+        }
+    }
+    if let Some(srx) = s.srx.as_ref() {
+        let pending: Vec<StarsMsg> = srx.try_iter().collect();
+        for m in pending {
+            changed |= apply_stars(s, m);
+        }
+    }
+    if let Some(irx) = s.irx.as_ref() {
+        let pending: Vec<InfoMsg> = irx.try_iter().collect();
+        for m in pending {
+            changed |= apply_info(s, m);
         }
     }
     if let Some(prx) = s.prx.as_ref() {
@@ -403,6 +1214,17 @@ fn apply_preview(s: &mut State, m: PreviewMsg) -> bool {
             "dv: video pick tile {} at {} ms",
             m.rel_path.display(),
             t0.elapsed().as_millis()
+        );
+    }
+    if m.tier == Tier::Demand
+        && m.result.is_ok()
+        && s.project.as_ref().is_some_and(|p| p.serial == m.serial)
+        && let Some(t0) = s.project_opened_at.take()
+    {
+        eprintln!(
+            "dv: first demand tile at {} ms ({})",
+            t0.elapsed().as_millis(),
+            m.rel_path.display()
         );
     }
     let key = (m.serial, m.rel_path);
@@ -437,6 +1259,22 @@ fn st(files: u64, bytes: u64, photos: u64, raws: u64, videos: u64) -> Stats {
 }
 
 fn proj(bucket: &str, name: &str, date: Option<(i32, u32, u32)>, stats: Stats) -> Project {
+    let mut p = proj_files(bucket, name, date, stats);
+    // Dance Night is a raw shoot: its files sit in a `RAW` folder.
+    if name.ends_with("Dance Night") {
+        for (i, f) in p.files.iter_mut().enumerate() {
+            f.rel_path = PathBuf::from(format!("{bucket}\\{name}\\RAW\\DSC0{}.ARW", i + 1));
+            f.kind = FileKind::Raw;
+            // Shot a minute apart from 18:00 UTC on Oct 24, 2026, so the Project screen's
+            // "Shot" line matches the folder's date.
+            f.modified = std::time::UNIX_EPOCH
+                + std::time::Duration::from_secs(1_792_864_800 + 60 * i as u64);
+        }
+    }
+    p
+}
+
+fn proj_files(bucket: &str, name: &str, date: Option<(i32, u32, u32)>, stats: Stats) -> Project {
     Project {
         name: name.to_string(),
         path: PathBuf::from(format!("F:\\{bucket}\\{name}")),
@@ -583,12 +1421,26 @@ mod tests {
 
     #[test]
     fn setup_skips_enumeration_when_scene_populated_state() {
+        // `setup` opens the cache; keep it away from the user's real one. Declared before the
+        // state so the temp dir outlives the cache threads the state owns.
+        let dir = tempfile::tempdir().unwrap();
         let mut s = State::default();
         fixture(&mut s);
+        let prev = std::env::var_os("DV_CACHE_DIR");
+        // SAFETY: no other test reads or writes DV_CACHE_DIR, and `setup` reads it only here.
+        unsafe { std::env::set_var("DV_CACHE_DIR", dir.path()) };
+        assert_eq!(cache_dir(), dir.path());
         let wake: rune::Waker = std::sync::Arc::new(|| {});
         setup(&mut s, wake);
         assert_eq!(s.drives.len(), 1);
         assert_eq!(s.drives[0].drive.label, "Studio SSD");
+        // SAFETY: as above.
+        unsafe {
+            match prev {
+                Some(v) => std::env::set_var("DV_CACHE_DIR", v),
+                None => std::env::remove_var("DV_CACHE_DIR"),
+            }
+        }
     }
 
     #[test]
@@ -1034,6 +1886,932 @@ mod tests {
         ));
         assert!(!apply(&mut s, serial, ScanMsg::Failed("x".into())));
         assert_eq!(s.drives[0].status, ScanStatus::Disconnected);
+    }
+
+    /// The first fixture project's key and its six files in modification order.
+    fn first_project(s: &State) -> ((u32, PathBuf), Vec<PathBuf>) {
+        let serial = s.drives[0].drive.serial;
+        let p = &s.drives[0].tree.as_ref().unwrap().buckets[0].projects[0];
+        (
+            (serial, p.path.clone()),
+            p.files.iter().map(|f| f.rel_path.clone()).collect(),
+        )
+    }
+
+    #[test]
+    fn toggle_star_moves_the_file_to_the_front_of_picks() {
+        let mut s = State::default();
+        fixture(&mut s);
+        let serial = s.drives[0].drive.serial;
+        plan_previews(&mut s, serial);
+        let (key, files) = first_project(&s);
+        let sixth = files[5].clone();
+        assert_ne!(s.picks[&key][0], sixth);
+        assert!(!s.is_starred(serial, &sixth));
+
+        assert!(toggle_star(&mut s, serial, &sixth));
+        assert!(s.is_starred(serial, &sixth));
+        assert_eq!(s.picks[&key][0], sixth);
+        assert_eq!(s.picks[&key].len(), 6);
+        assert!(s.thumbs.contains_key(&(serial, sixth.clone())));
+
+        assert!(toggle_star(&mut s, serial, &sixth));
+        assert!(!s.is_starred(serial, &sixth));
+        assert_ne!(s.picks[&key][0], sixth);
+    }
+
+    #[test]
+    fn loaded_stars_replan_picks() {
+        let mut s = State::default();
+        fixture(&mut s);
+        let serial = s.drives[0].drive.serial;
+        plan_previews(&mut s, serial);
+        let (key, files) = first_project(&s);
+        let fourth = files[3].clone();
+        load_stars(&mut s, serial);
+        assert!(apply_stars(
+            &mut s,
+            StarsMsg::Loaded {
+                serial,
+                seq: 1,
+                stars: vec![fourth.clone()],
+            }
+        ));
+        assert!(s.is_starred(serial, &fourth));
+        assert_eq!(s.picks[&key][0], fourth);
+        assert_eq!(s.starred_files.len(), 1);
+        assert_eq!(s.starred_files[0].rel_path, fourth);
+        assert_eq!(s.starred_files[0].project_name, "Club Mixer");
+    }
+
+    #[test]
+    fn stars_match_case_insensitively() {
+        let mut s = State::default();
+        fixture(&mut s);
+        let serial = s.drives[0].drive.serial;
+        plan_previews(&mut s, serial);
+        let (key, files) = first_project(&s);
+        let third = files[2].clone();
+        let upper = PathBuf::from(third.to_string_lossy().to_uppercase());
+        assert_ne!(upper, third);
+        assert!(toggle_star(&mut s, serial, &upper));
+        assert!(s.is_starred(serial, &third));
+        assert_eq!(s.picks[&key][0], third, "picks keep the tree's own case");
+    }
+
+    #[test]
+    fn toggle_star_unknown_serial_is_false() {
+        let mut s = State::default();
+        fixture(&mut s);
+        assert!(!toggle_star(&mut s, 12345, Path::new("a.jpg")));
+        assert!(s.stars.is_empty());
+    }
+
+    #[test]
+    fn loaded_stars_on_a_rescanning_drive_do_not_queue_demand() {
+        let mut s = State::default();
+        fixture(&mut s);
+        let d = s.drives[0].drive.clone();
+        let serial = d.serial;
+        let tree = s.drives[0].tree.clone().unwrap();
+        let (key, files) = first_project(&s);
+        let fourth = files[3].clone();
+        apply_drive(&mut s, DriveEvent::Removed(serial));
+        assert!(apply_drive(&mut s, DriveEvent::Arrived(d)));
+        assert_eq!(s.drives[0].status, ScanStatus::Scanning);
+        assert!(
+            s.drives[0].tree.is_some(),
+            "old tree kept during the rescan"
+        );
+
+        let seq = s.stars_seq[&serial];
+        assert!(apply_stars(
+            &mut s,
+            StarsMsg::Loaded {
+                serial,
+                seq,
+                stars: vec![fourth.clone()],
+            }
+        ));
+        assert!(s.is_starred(serial, &fourth));
+        assert!(!s.thumbs.keys().any(|(ser, _)| *ser == serial));
+        assert!(!s.picks.keys().any(|(ser, _)| *ser == serial));
+
+        let cur = s.drives[0].scan_gen;
+        assert!(apply_gen(&mut s, serial, cur, ScanMsg::Done(tree)));
+        assert_eq!(s.picks[&key][0], fourth);
+    }
+
+    #[test]
+    fn a_toggle_during_a_load_asks_for_the_stars_again() {
+        let mut s = State::default();
+        fixture(&mut s);
+        let serial = s.drives[0].drive.serial;
+        plan_previews(&mut s, serial);
+        let (key, files) = first_project(&s);
+        let sixth = files[5].clone();
+        load_stars(&mut s, serial);
+        s.cache_cmds.clear();
+        assert!(toggle_star(&mut s, serial, &sixth));
+        assert_eq!(
+            s.cache_cmds,
+            vec![
+                CacheCmd::SetStar {
+                    serial,
+                    rel_path: sixth.clone(),
+                    on: true,
+                },
+                CacheCmd::LoadStars { serial, seq: 2 },
+            ]
+        );
+        // The stale reply, read before the write, is ignored: the toggle stays.
+        assert!(!apply_stars(
+            &mut s,
+            StarsMsg::Loaded {
+                serial,
+                seq: 1,
+                stars: vec![],
+            },
+        ));
+        assert!(s.is_starred(serial, &sixth));
+        assert_eq!(s.picks[&key][0], sixth);
+        // The fresh reply, read after the write, installs.
+        apply_stars(
+            &mut s,
+            StarsMsg::Loaded {
+                serial,
+                seq: 2,
+                stars: vec![sixth.clone()],
+            },
+        );
+        assert!(s.is_starred(serial, &sixth));
+        assert_eq!(s.picks[&key][0], sixth);
+        // No load in flight now: a toggle sends only the write.
+        s.cache_cmds.clear();
+        toggle_star(&mut s, serial, &sixth);
+        assert!(matches!(s.cache_cmds[..], [CacheCmd::SetStar { .. }]));
+    }
+
+    #[test]
+    fn a_second_toggle_between_the_replies_wins() {
+        let mut s = State::default();
+        fixture(&mut s);
+        let serial = s.drives[0].drive.serial;
+        plan_previews(&mut s, serial);
+        let (_, files) = first_project(&s);
+        let sixth = files[5].clone();
+        load_stars(&mut s, serial); // seq 1
+        toggle_star(&mut s, serial, &sixth); // on; asks again with seq 2
+        assert!(!apply_stars(
+            &mut s,
+            StarsMsg::Loaded {
+                serial,
+                seq: 1,
+                stars: vec![],
+            },
+        ));
+        assert!(s.is_starred(serial, &sixth));
+        toggle_star(&mut s, serial, &sixth); // off; seq 2 is still out, so asks with seq 3
+        assert_eq!(
+            s.cache_cmds.last(),
+            Some(&CacheCmd::LoadStars { serial, seq: 3 })
+        );
+        // Seq 2 was read between the two writes: it says starred, and is dropped.
+        assert!(!apply_stars(
+            &mut s,
+            StarsMsg::Loaded {
+                serial,
+                seq: 2,
+                stars: vec![sixth.clone()],
+            },
+        ));
+        assert!(!s.is_starred(serial, &sixth));
+        apply_stars(
+            &mut s,
+            StarsMsg::Loaded {
+                serial,
+                seq: 3,
+                stars: vec![],
+            },
+        );
+        assert!(!s.is_starred(serial, &sixth));
+        assert!(s.starred_files.is_empty());
+        assert!(s.stars_inflight.is_empty());
+    }
+
+    #[test]
+    fn empty_stars_for_a_drive_without_stars_change_nothing() {
+        let mut s = State::default();
+        fixture(&mut s);
+        let serial = s.drives[0].drive.serial;
+        plan_previews(&mut s, serial);
+        load_stars(&mut s, serial);
+        assert!(!apply_stars(
+            &mut s,
+            StarsMsg::Loaded {
+                serial,
+                seq: 1,
+                stars: vec![],
+            }
+        ));
+    }
+
+    fn dance_night(s: &State) -> PathBuf {
+        s.drives[0].tree.as_ref().unwrap().buckets[0].projects[1]
+            .path
+            .clone()
+    }
+
+    #[test]
+    fn open_project_sets_the_view_groups_files_and_marks_tiles_pending() {
+        let mut s = State::default();
+        fixture(&mut s);
+        let serial = s.drives[0].drive.serial;
+        let path = dance_night(&s);
+        assert!(open_project(&mut s, serial, &path));
+        assert_eq!(
+            s.view,
+            View::Project {
+                serial,
+                path: path.clone()
+            }
+        );
+        let p = s.project.as_ref().unwrap();
+        assert_eq!(p.name, "2026.10.24 Dance Night");
+        assert_eq!(p.bucket, "Client Work");
+        let names: Vec<&str> = p.groups.iter().map(|g| g.name.as_str()).collect();
+        assert_eq!(names, ["RAW"]);
+        assert_eq!(p.groups[0].files.len(), 6);
+        assert_eq!(p.groups[0].shown, 6);
+        assert!(p.range.is_some());
+        assert_eq!(p.info, None);
+        for f in &p.groups[0].files {
+            assert!(matches!(
+                s.thumbs.get(&(serial, f.rel_path.clone())),
+                Some(ThumbState::Pending)
+            ));
+        }
+        assert_eq!(s.demand_order.len(), 6);
+
+        close_project(&mut s);
+        assert_eq!(s.view, View::Library);
+        assert!(s.project.is_none());
+        assert_eq!(s.thumbs.len(), 6, "tiles stay cached");
+    }
+
+    #[test]
+    fn open_project_unknown_path_or_serial_is_false() {
+        let mut s = State::default();
+        fixture(&mut s);
+        let serial = s.drives[0].drive.serial;
+        assert!(!open_project(&mut s, serial, Path::new("F:\\Nope")));
+        let path = dance_night(&s);
+        assert!(!open_project(&mut s, 1, &path));
+        assert_eq!(s.view, View::Library);
+        assert!(s.project.is_none());
+    }
+
+    #[test]
+    fn open_project_on_a_disconnected_drive_opens_without_requests() {
+        let mut s = State::default();
+        fixture(&mut s);
+        let serial = s.drives[0].drive.serial;
+        apply_drive(&mut s, DriveEvent::Removed(serial));
+        let path = dance_night(&s);
+        assert!(open_project(&mut s, serial, &path));
+        assert!(s.project.is_some());
+        assert!(s.thumbs.is_empty());
+    }
+
+    #[test]
+    fn open_project_requests_starred_files_too() {
+        let mut s = State::default();
+        fixture(&mut s);
+        let serial = s.drives[0].drive.serial;
+        let path = set_dance_night_files(&mut s, (0..70).map(|i| format!("{i:03}.jpg")));
+        // Files sort by time, so the 65th file is index 64, past the 60 shown.
+        let starred = PathBuf::from("Client Work\\2026.10.24 Dance Night\\064.jpg");
+        let shown_dup = PathBuf::from("Client Work\\2026.10.24 Dance Night\\002.jpg");
+        let set = s.stars.entry(serial).or_default();
+        set.insert(path_key(&starred));
+        set.insert(path_key(&shown_dup));
+        assert!(open_project(&mut s, serial, &path));
+        let p = s.project.as_ref().unwrap();
+        assert_eq!(p.groups[0].shown, 60);
+        assert!(
+            !p.groups[0].files[..60]
+                .iter()
+                .any(|f| f.rel_path == starred)
+        );
+        assert!(matches!(
+            s.thumbs.get(&(serial, starred.clone())),
+            Some(ThumbState::Pending)
+        ));
+        assert!(
+            !s.thumbs
+                .contains_key(&(serial, p.groups[0].files[65].rel_path.clone())),
+            "an unstarred file past the slice is not asked for"
+        );
+        assert_eq!(
+            s.demand_order.len(),
+            61,
+            "a shown starred file is requested once"
+        );
+    }
+
+    #[test]
+    fn show_more_in_pages_and_requests_new_tiles() {
+        let mut s = State::default();
+        fixture(&mut s);
+        let serial = s.drives[0].drive.serial;
+        let path = dance_night(&s);
+        // Grow the project to 200 root files.
+        let project = &mut s.drives[0].tree.as_mut().unwrap().buckets[0].projects[1];
+        project.files = (0..200u64)
+            .map(|i| FileEntry {
+                rel_path: PathBuf::from(format!("Client Work\\2026.10.24 Dance Night\\{i:03}.jpg")),
+                size: 1,
+                modified: std::time::UNIX_EPOCH + Duration::from_secs(i),
+                kind: FileKind::Photo,
+            })
+            .collect();
+        assert!(open_project(&mut s, serial, &path));
+        assert_eq!(s.project.as_ref().unwrap().groups[0].name, "Files");
+        assert_eq!(s.thumbs.len(), 60);
+        assert!(show_more_in(&mut s, 0));
+        assert_eq!(s.project.as_ref().unwrap().groups[0].shown, 180);
+        assert_eq!(s.thumbs.len(), 180);
+        assert!(show_more_in(&mut s, 0));
+        assert_eq!(s.thumbs.len(), 200);
+        assert!(!show_more_in(&mut s, 0));
+        assert!(!show_more_in(&mut s, 9));
+    }
+
+    #[test]
+    fn demand_cap_evicts_oldest_keys_but_never_a_current_pick() {
+        let mut s = State::default();
+        fixture(&mut s);
+        let serial = s.drives[0].drive.serial;
+        let root = PathBuf::from("F:\\");
+        let file = |i: usize| FileEntry {
+            rel_path: PathBuf::from(format!("X\\{i:04}.jpg")),
+            size: 1,
+            modified: std::time::UNIX_EPOCH,
+            kind: FileKind::Photo,
+        };
+        let first: Vec<FileEntry> = (0..3).map(file).collect();
+        request_tiles(&mut s, serial, &root, &first);
+        // File 0 becomes a pick of some project after it was requested.
+        s.picks.insert(
+            (serial, PathBuf::from("F:\\X")),
+            vec![first[0].rel_path.clone()],
+        );
+        let more: Vec<FileEntry> = (3..DEMAND_CAP + 2).map(file).collect();
+        request_tiles(&mut s, serial, &root, &more);
+        assert_eq!(s.demand_order.len(), DEMAND_CAP);
+        let k0 = (serial, first[0].rel_path.clone());
+        assert!(s.thumbs.contains_key(&k0));
+        assert!(!s.thumbs.contains_key(&(serial, first[1].rel_path.clone())));
+        assert!(!s.thumbs.contains_key(&(serial, first[2].rel_path.clone())));
+        assert_eq!(s.thumbs.len(), DEMAND_CAP);
+        // The pick moved to the back of the queue and stays tracked.
+        assert_eq!(s.demand_order.back(), Some(&k0));
+    }
+
+    /// Replaces the files of the fixture's Dance Night project and returns its path.
+    fn set_dance_night_files(s: &mut State, rels: impl Iterator<Item = String>) -> PathBuf {
+        let path = dance_night(s);
+        let project = &mut s.drives[0].tree.as_mut().unwrap().buckets[0].projects[1];
+        project.files = rels
+            .enumerate()
+            .map(|(i, rel)| FileEntry {
+                rel_path: PathBuf::from(format!("Client Work\\2026.10.24 Dance Night\\{rel}")),
+                size: 1,
+                modified: std::time::UNIX_EPOCH + Duration::from_secs(i as u64),
+                kind: FileKind::Photo,
+            })
+            .collect();
+        path
+    }
+
+    fn assert_shown_tiles_present(s: &State) {
+        let p = s.project.as_ref().unwrap();
+        let mut n = 0;
+        for f in shown_files(p) {
+            assert!(
+                s.thumbs.contains_key(&(p.serial, f.rel_path.clone())),
+                "{} was evicted",
+                f.rel_path.display()
+            );
+            n += 1;
+        }
+        assert!(n > 0);
+    }
+
+    #[test]
+    fn open_project_with_eleven_groups_keeps_all_shown_tiles() {
+        let mut s = State::default();
+        fixture(&mut s);
+        let serial = s.drives[0].drive.serial;
+        let rels = (0..11).flat_map(|g| (0..60).map(move |i| format!("G{g:02}\\{i:03}.jpg")));
+        let path = set_dance_night_files(&mut s, rels);
+        assert!(open_project(&mut s, serial, &path));
+        let p = s.project.as_ref().unwrap();
+        assert_eq!(p.groups.len(), 11);
+        assert!(p.groups.iter().all(|g| g.shown == 60));
+        assert_shown_tiles_present(&s);
+        assert_eq!(s.thumbs.len(), 660, "every shown tile is kept past the cap");
+        assert_eq!(s.demand_order.len(), 660, "and stays tracked");
+    }
+
+    #[test]
+    fn show_more_five_times_keeps_the_first_tiles() {
+        let mut s = State::default();
+        fixture(&mut s);
+        let serial = s.drives[0].drive.serial;
+        let path = set_dance_night_files(&mut s, (0..1000).map(|i| format!("{i:04}.jpg")));
+        assert!(open_project(&mut s, serial, &path));
+        let first: Vec<PathBuf> = s.project.as_ref().unwrap().groups[0].files[..60]
+            .iter()
+            .map(|f| f.rel_path.clone())
+            .collect();
+        for _ in 0..5 {
+            assert!(show_more_in(&mut s, 0));
+        }
+        assert_eq!(s.project.as_ref().unwrap().groups[0].shown, 660);
+        assert_shown_tiles_present(&s);
+        for rel in &first {
+            assert!(s.thumbs.contains_key(&(serial, rel.clone())));
+        }
+        // Closing frees the protection: the next request evicts the oldest off-screen tiles.
+        close_project(&mut s);
+        let extra = FileEntry {
+            rel_path: PathBuf::from("X\\extra.jpg"),
+            size: 1,
+            modified: std::time::UNIX_EPOCH,
+            kind: FileKind::Photo,
+        };
+        request_tiles(&mut s, serial, Path::new("F:\\"), &[extra]);
+        assert_eq!(s.thumbs.len(), DEMAND_CAP);
+        assert!(!s.thumbs.contains_key(&(serial, first[0].clone())));
+    }
+
+    #[test]
+    fn rescan_after_re_arrival_requests_the_open_projects_tiles_again() {
+        let mut s = State::default();
+        fixture(&mut s);
+        let d = s.drives[0].drive.clone();
+        let path = set_dance_night_files(&mut s, (0..80).map(|i| format!("{i:03}.jpg")));
+        assert!(open_project(&mut s, d.serial, &path));
+        let tree = s.drives[0].tree.clone().unwrap();
+        apply_drive(&mut s, DriveEvent::Removed(d.serial));
+        assert!(apply_drive(&mut s, DriveEvent::Arrived(d.clone())));
+        assert!(!s.thumbs.keys().any(|(ser, _)| *ser == d.serial));
+        assert!(apply(&mut s, d.serial, ScanMsg::Done(tree)));
+        assert_shown_tiles_present(&s);
+        let p = s.project.as_ref().unwrap();
+        let beyond = (d.serial, p.groups[0].files[70].rel_path.clone());
+        assert!(
+            !s.thumbs.contains_key(&beyond),
+            "only the shown slice is asked for"
+        );
+    }
+
+    #[test]
+    fn eviction_keeps_starred_tiles_on_the_starred_screen() {
+        let mut s = State::default();
+        fixture(&mut s);
+        let serial = s.drives[0].drive.serial;
+        let (_, files) = first_project(&s);
+        s.stars
+            .entry(serial)
+            .or_default()
+            .insert(path_key(&files[1]));
+        resolve_starred(&mut s);
+        open_starred(&mut s);
+        let more: Vec<FileEntry> = (0..DEMAND_CAP + 5)
+            .map(|i| FileEntry {
+                rel_path: PathBuf::from(format!("X\\{i:04}.jpg")),
+                size: 1,
+                modified: std::time::UNIX_EPOCH,
+                kind: FileKind::Photo,
+            })
+            .collect();
+        request_tiles(&mut s, serial, Path::new("F:\\"), &more);
+        assert!(s.thumbs.contains_key(&(serial, files[1].clone())));
+        assert_eq!(s.thumbs.len(), DEMAND_CAP);
+    }
+
+    #[test]
+    fn apply_info_installs_only_for_the_open_project() {
+        let mut s = State::default();
+        fixture(&mut s);
+        let serial = s.drives[0].drive.serial;
+        let path = dance_night(&s);
+        let rel = PathBuf::from("Client Work\\2026.10.24 Dance Night");
+        let info = crate::info::ProjectInfo {
+            camera: Some("Sony a7 IV".into()),
+            ..Default::default()
+        };
+        let msg = |rel: PathBuf| InfoMsg::Ready {
+            serial,
+            rel,
+            info: info.clone(),
+        };
+        assert!(!apply_info(&mut s, msg(rel.clone())), "no project open");
+        open_project(&mut s, serial, &path);
+        assert!(!apply_info(&mut s, msg(PathBuf::from("Other"))));
+        assert_eq!(s.project.as_ref().unwrap().info, None);
+        let (tx, rx) = mpsc::channel();
+        s.irx = Some(rx);
+        tx.send(msg(rel)).unwrap();
+        assert!(drain(&mut s));
+        assert_eq!(s.project.as_ref().unwrap().info.as_ref(), Some(&info));
+    }
+
+    #[test]
+    fn info_reply_survives_a_letter_change_and_the_worker_respawns() {
+        let mut s = State::default();
+        fixture(&mut s);
+        let d = s.drives[0].drive.clone();
+        let path = dance_night(&s);
+        let (itx, irx) = mpsc::channel();
+        s.itx = Some(itx);
+        s.irx = Some(irx);
+        s.wake = Some(std::sync::Arc::new(|| {}));
+        assert!(open_project(&mut s, d.serial, &path));
+        // The first worker's reply is still in flight when the drive comes back as G:.
+        let rel = s.project.as_ref().unwrap().rel.clone();
+        let g_tree = retarget(s.drives[0].tree.as_ref().unwrap(), 'G');
+        apply_drive(&mut s, DriveEvent::Removed(d.serial));
+        let mut g = d.clone();
+        g.letter = 'G';
+        apply_drive(&mut s, DriveEvent::Arrived(g));
+        assert!(apply(&mut s, d.serial, ScanMsg::Done(g_tree)));
+        assert!(s.project.as_ref().unwrap().path.starts_with("G:\\"));
+        let info = crate::info::ProjectInfo {
+            camera: Some("Sony a7 IV".into()),
+            ..Default::default()
+        };
+        assert!(apply_info(
+            &mut s,
+            InfoMsg::Ready {
+                serial: d.serial,
+                rel,
+                info: info.clone()
+            }
+        ));
+        assert_eq!(s.project.as_ref().unwrap().info.as_ref(), Some(&info));
+        // With no info yet, a rebuild starts the worker again (it finds no files on a missing
+        // drive and replies with an empty info for the same relative path).
+        s.project.as_mut().unwrap().info = None;
+        let again = retarget(s.drives[0].tree.as_ref().unwrap(), 'G');
+        s.drives[0].status = ScanStatus::Scanning;
+        assert!(apply(&mut s, d.serial, ScanMsg::Done(again)));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while s.project.as_ref().unwrap().info.is_none() {
+            assert!(Instant::now() < deadline, "no info reply after the rebuild");
+            std::thread::sleep(Duration::from_millis(10));
+            drain(&mut s);
+        }
+    }
+
+    #[test]
+    fn tile_requests_use_the_live_letter_while_rescanning_and_failed_tiles_retry() {
+        let mut s = State::default();
+        fixture(&mut s);
+        let d = s.drives[0].drive.clone();
+        let path = set_dance_night_files(&mut s, (0..200).map(|i| format!("{i:03}.jpg")));
+        assert!(open_project(&mut s, d.serial, &path));
+        assert_eq!(drive_root(&s, d.serial), Some(PathBuf::from("F:\\")));
+        let g_tree = retarget(s.drives[0].tree.as_ref().unwrap(), 'G');
+        apply_drive(&mut s, DriveEvent::Removed(d.serial));
+        let mut g = d.clone();
+        g.letter = 'G';
+        apply_drive(&mut s, DriveEvent::Arrived(g));
+        assert_eq!(s.drives[0].status, ScanStatus::Scanning);
+        assert_eq!(
+            s.drives[0].tree.as_ref().unwrap().root,
+            PathBuf::from("F:\\"),
+            "the kept tree still has the old letter"
+        );
+        assert_eq!(drive_root(&s, d.serial), Some(PathBuf::from("G:\\")));
+        assert!(show_more_in(&mut s, 0), "requests go out against G:");
+
+        // A tile that failed during the window is retried once the scan is Done.
+        let shown = s.project.as_ref().unwrap().groups[0].files[0]
+            .rel_path
+            .clone();
+        s.thumbs
+            .insert((d.serial, shown.clone()), ThumbState::Failed);
+        assert!(apply(&mut s, d.serial, ScanMsg::Done(g_tree)));
+        assert_eq!(drive_root(&s, d.serial), Some(PathBuf::from("G:\\")));
+        assert!(matches!(
+            s.thumbs.get(&(d.serial, shown)),
+            Some(ThumbState::Pending)
+        ));
+    }
+
+    #[test]
+    fn starred_files_follow_toggles_incrementally_in_tree_order() {
+        let mut s = State::default();
+        fixture(&mut s);
+        let serial = s.drives[0].drive.serial;
+        let (_, files) = first_project(&s);
+        let other = s.drives[0].tree.as_ref().unwrap().buckets[0].projects[1]
+            .files
+            .first()
+            .unwrap()
+            .rel_path
+            .clone();
+        let full = |s: &State| {
+            let mut c = State {
+                drives: s.drives.clone(),
+                stars: s.stars.clone(),
+                ..State::default()
+            };
+            resolve_starred(&mut c);
+            c.starred_files
+                .iter()
+                .map(|e| (e.rel_path.clone(), e.project_rel.clone()))
+                .collect::<Vec<_>>()
+        };
+        let mine = |s: &State| {
+            s.starred_files
+                .iter()
+                .map(|e| (e.rel_path.clone(), e.project_rel.clone()))
+                .collect::<Vec<_>>()
+        };
+        // Out of tree order on purpose: later project first, then an earlier one, then an
+        // earlier file of that project.
+        for f in [&other, &files[3], &files[1]] {
+            assert!(toggle_star(&mut s, serial, f));
+            assert_eq!(mine(&s), full(&s));
+        }
+        assert_eq!(s.starred_files.len(), 3);
+        for f in [&files[3], &other, &files[1]] {
+            assert!(toggle_star(&mut s, serial, f));
+            assert_eq!(mine(&s), full(&s));
+        }
+        assert!(s.starred_files.is_empty());
+    }
+
+    #[test]
+    fn replan_picks_reports_changed_when_not_done() {
+        let mut s = State::default();
+        fixture(&mut s);
+        let serial = s.drives[0].drive.serial;
+        let (key, files) = first_project(&s);
+        plan_previews(&mut s, serial);
+        s.drives[0].status = ScanStatus::Scanning;
+        s.stars
+            .entry(serial)
+            .or_default()
+            .insert(path_key(&files[5]));
+        assert!(replan_picks(&mut s, serial, None));
+        assert_eq!(s.picks[&key][0], files[5]);
+        assert!(
+            !replan_picks(&mut s, serial, None),
+            "nothing left to change"
+        );
+    }
+
+    #[test]
+    fn open_starred_requests_starred_tiles_on_connected_drives() {
+        let mut s = State::default();
+        fixture(&mut s);
+        let serial = s.drives[0].drive.serial;
+        let (_, files) = first_project(&s);
+        s.stars
+            .entry(serial)
+            .or_default()
+            .insert(path_key(&files[1]));
+        resolve_starred(&mut s);
+        open_starred(&mut s);
+        assert_eq!(s.view, View::Starred);
+        assert_eq!(s.thumbs.len(), 1);
+        assert!(s.thumbs.contains_key(&(serial, files[1].clone())));
+    }
+
+    #[test]
+    fn removal_keeps_the_open_project() {
+        let mut s = State::default();
+        fixture(&mut s);
+        let serial = s.drives[0].drive.serial;
+        let path = dance_night(&s);
+        open_project(&mut s, serial, &path);
+        apply_drive(&mut s, DriveEvent::Removed(serial));
+        assert!(s.project.is_some());
+        assert!(matches!(s.view, View::Project { .. }));
+    }
+
+    /// `tree` with every path's `F:\` swapped for `{letter}:\`.
+    fn retarget(tree: &Tree, letter: char) -> Tree {
+        let swap = |p: &Path| {
+            PathBuf::from(
+                p.to_string_lossy()
+                    .replacen("F:\\", &format!("{letter}:\\"), 1),
+            )
+        };
+        let mut t = tree.clone();
+        t.root = swap(&t.root);
+        for b in &mut t.buckets {
+            b.path = swap(&b.path);
+            for p in &mut b.projects {
+                p.path = swap(&p.path);
+            }
+        }
+        t
+    }
+
+    #[test]
+    fn re_arrival_under_a_new_letter_rebuilds_the_open_project() {
+        let mut s = State::default();
+        fixture(&mut s);
+        let d = s.drives[0].drive.clone();
+        let path = set_dance_night_files(&mut s, (0..200).map(|i| format!("{i:03}.jpg")));
+        assert!(open_project(&mut s, d.serial, &path));
+        assert!(show_more_in(&mut s, 0));
+        assert_eq!(s.project.as_ref().unwrap().groups[0].shown, 180);
+        let mut g_tree = retarget(s.drives[0].tree.as_ref().unwrap(), 'G');
+        let gone = PathBuf::from("Client Work\\2026.10.24 Dance Night\\000.jpg");
+        g_tree.buckets[0].projects[1]
+            .files
+            .retain(|f| f.rel_path != gone);
+
+        apply_drive(&mut s, DriveEvent::Removed(d.serial));
+        let mut g = d.clone();
+        g.letter = 'G';
+        assert!(apply_drive(&mut s, DriveEvent::Arrived(g)));
+        assert!(apply(&mut s, d.serial, ScanMsg::Done(g_tree)));
+
+        let p = s.project.as_ref().expect("still open");
+        assert!(p.path.starts_with("G:\\"), "{}", p.path.display());
+        assert_eq!(p.rel, PathBuf::from("Client Work\\2026.10.24 Dance Night"));
+        assert_eq!(p.groups[0].files.len(), 199);
+        assert!(!p.groups[0].files.iter().any(|f| f.rel_path == gone));
+        assert_eq!(p.groups[0].shown, 180, "paging survives the re-plug");
+        assert_eq!(
+            s.view,
+            View::Project {
+                serial: d.serial,
+                path: p.path.clone()
+            }
+        );
+        assert_shown_tiles_present(&s);
+    }
+
+    #[test]
+    fn a_project_gone_after_re_arrival_closes_the_screen() {
+        let mut s = State::default();
+        fixture(&mut s);
+        let d = s.drives[0].drive.clone();
+        let path = dance_night(&s);
+        assert!(open_project(&mut s, d.serial, &path));
+        let mut tree = s.drives[0].tree.clone().unwrap();
+        tree.buckets[0].projects.remove(1);
+        apply_drive(&mut s, DriveEvent::Removed(d.serial));
+        apply_drive(&mut s, DriveEvent::Arrived(d.clone()));
+        assert!(apply(&mut s, d.serial, ScanMsg::Done(tree)));
+        assert!(s.project.is_none());
+        assert_eq!(s.view, View::Library);
+    }
+
+    /// The fixture with Dance Night grown to 20 photos, a paused one-worker pipeline and the
+    /// drive's picks planned; returns the project key and its first non-pick file.
+    fn twenty_with_pipeline(s: &mut State, dir: &Path) -> ((u32, PathBuf), PathBuf) {
+        fixture(s);
+        let serial = s.drives[0].drive.serial;
+        let path = set_dance_night_files(s, (0..20).map(|i| format!("{i:03}.jpg")));
+        let (ptx, prx) = mpsc::channel();
+        s.prx = Some(prx);
+        let pipe = Pipeline::start(dir.to_path_buf(), 1, ptx, Arc::new(|| {}));
+        pipe.pause_for_test();
+        s.pipeline = Some(pipe);
+        plan_previews(s, serial);
+        let key = (serial, path);
+        let project = &s.drives[0].tree.as_ref().unwrap().buckets[0].projects[1];
+        let off = project
+            .files
+            .iter()
+            .map(|f| f.rel_path.clone())
+            .find(|r| !s.picks[&key].contains(r))
+            .unwrap();
+        (key, off)
+    }
+
+    #[test]
+    fn a_star_on_a_disconnected_drive_repicks_without_demand_jobs() {
+        let dir = tempfile::tempdir().unwrap();
+        // Connected: the newly picked file is asked for.
+        let mut s = State::default();
+        let (key, off) = twenty_with_pipeline(&mut s, dir.path());
+        let serial = key.0;
+        let before = s.pipeline.as_ref().unwrap().pending().0;
+        assert!(toggle_star(&mut s, serial, &off));
+        assert_eq!(s.picks[&key][0], off);
+        // The star re-spreads the other picks too, so at least the starred file is new.
+        assert!(s.pipeline.as_ref().unwrap().pending().0 > before);
+        assert!(matches!(
+            s.thumbs.get(&(serial, off.clone())),
+            Some(ThumbState::Pending)
+        ));
+
+        // Disconnected: the picks change, nothing is queued and no tile goes Pending.
+        let dir2 = tempfile::tempdir().unwrap();
+        let mut s = State::default();
+        let (key, off) = twenty_with_pipeline(&mut s, dir2.path());
+        apply_drive(&mut s, DriveEvent::Removed(serial));
+        assert!(toggle_star(&mut s, serial, &off));
+        assert!(s.is_starred(serial, &off));
+        assert_eq!(s.picks[&key][0], off);
+        assert!(!s.thumbs.contains_key(&(serial, off.clone())));
+        assert_eq!(s.pipeline.as_ref().unwrap().pending(), (0, 0, 0));
+    }
+
+    #[test]
+    fn starred_files_of_the_open_project_survive_eviction_beyond_the_shown_slice() {
+        let mut s = State::default();
+        fixture(&mut s);
+        let serial = s.drives[0].drive.serial;
+        let path = set_dance_night_files(&mut s, (0..80).map(|i| format!("{i:03}.jpg")));
+        let starred: Vec<PathBuf> = (70..78)
+            .map(|i| PathBuf::from(format!("Client Work\\2026.10.24 Dance Night\\{i:03}.jpg")))
+            .collect();
+        let set = s.stars.entry(serial).or_default();
+        for r in &starred {
+            set.insert(path_key(r));
+        }
+        resolve_starred(&mut s);
+        assert_eq!(s.starred_files.len(), 8);
+        assert!(open_project(&mut s, serial, &path));
+        let more: Vec<FileEntry> = (0..DEMAND_CAP + 5)
+            .map(|i| FileEntry {
+                rel_path: PathBuf::from(format!("X\\{i:04}.jpg")),
+                size: 1,
+                modified: std::time::UNIX_EPOCH,
+                kind: FileKind::Photo,
+            })
+            .collect();
+        request_tiles(&mut s, serial, Path::new("F:\\"), &more);
+        for r in &starred {
+            assert!(s.thumbs.contains_key(&(serial, r.clone())), "{r:?} evicted");
+        }
+    }
+
+    #[test]
+    fn a_stars_reply_asks_for_the_open_projects_new_starred_tiles() {
+        let mut s = State::default();
+        fixture(&mut s);
+        let serial = s.drives[0].drive.serial;
+        let path = set_dance_night_files(&mut s, (0..80).map(|i| format!("{i:03}.jpg")));
+        assert!(open_project(&mut s, serial, &path));
+        let far = PathBuf::from("Client Work\\2026.10.24 Dance Night\\075.jpg");
+        assert!(!s.thumbs.contains_key(&(serial, far.clone())));
+        load_stars(&mut s, serial);
+        assert!(apply_stars(
+            &mut s,
+            StarsMsg::Loaded {
+                serial,
+                seq: 1,
+                stars: vec![far.clone()],
+            }
+        ));
+        assert!(s.thumbs.contains_key(&(serial, far)));
+    }
+
+    #[test]
+    fn toggle_star_finds_the_owner_by_the_longest_project_prefix() {
+        let mut s = State::default();
+        fixture(&mut s);
+        let tree = s.drives[0].tree.as_ref().unwrap();
+        assert_eq!(
+            owner_project(
+                tree,
+                Path::new("client work\\2026.10.24 dance night\\RAW\\x.ARW")
+            ),
+            Some(PathBuf::from("Client Work\\2026.10.24 Dance Night"))
+        );
+        assert_eq!(owner_project(tree, Path::new("Client Work\\x.jpg")), None);
+        assert_eq!(
+            owner_project(tree, Path::new("Client Work\\2026.10.24 Dance Night")),
+            None
+        );
+    }
+
+    #[test]
+    fn other_files_are_never_requested() {
+        let mut s = State::default();
+        fixture(&mut s);
+        let serial = s.drives[0].drive.serial;
+        let xmp = FileEntry {
+            rel_path: PathBuf::from("X\\a.xmp"),
+            size: 1,
+            modified: std::time::UNIX_EPOCH,
+            kind: FileKind::Other,
+        };
+        assert_eq!(request_tiles(&mut s, serial, Path::new("F:\\"), &[xmp]), 0);
+        assert!(s.thumbs.is_empty());
     }
 
     #[test]

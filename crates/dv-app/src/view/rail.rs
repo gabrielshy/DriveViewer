@@ -1,7 +1,8 @@
 use rune::{El, col, el, row, text};
 
 use crate::format;
-use crate::state::{DriveView, ScanStatus, State};
+use crate::project::View;
+use crate::state::{DriveView, ScanStatus, State, close_project, open_starred};
 use crate::theme::{self, RADIUS_CARD, RADIUS_CONTROL, palette};
 
 use super::RAIL_WIDTH;
@@ -23,11 +24,28 @@ pub fn rail(s: &State) -> El {
     }
     rail = rail.child(drives);
 
+    // Starred files on connected drives: the same list the Starred screen shows.
+    let stars: usize = s.visible_starred().count();
+    let on_library = matches!(s.view, View::Library | View::Project { .. });
     let nav = col()
         .gap(2.0)
-        .child(nav_item("nav-library", "Library", true))
-        .child(nav_item("nav-starred", "Starred", false))
-        .child(nav_item("nav-storage", "Storage", false));
+        .child(
+            nav_item("nav-library", "Library", on_library, None).on_press(|s: &mut State| {
+                close_project(s);
+                s.view = View::Library;
+            }),
+        )
+        .child(
+            nav_item(
+                "nav-starred",
+                "Starred",
+                s.view == View::Starred,
+                (stars > 0).then_some(stars),
+            )
+            .on_press(|s: &mut State| open_starred(s)),
+        )
+        // Storage arrives in Milestone 4.
+        .child(nav_item("nav-storage", "Storage", false, None));
     rail = rail.child(nav);
 
     let files = s.total_files();
@@ -108,14 +126,14 @@ fn drive_card(d: &DriveView) -> El {
         )
 }
 
-fn nav_item(key: &'static str, label: &'static str, on: bool) -> El {
+fn nav_item(key: &'static str, label: &'static str, on: bool, count: Option<usize>) -> El {
     let p = palette();
     let (fill, ink) = if on {
         (p.accent_bg, p.accent)
     } else {
         (rune::Color::TRANSPARENT, p.text2)
     };
-    row()
+    let item = row()
         .key(key)
         .role("button")
         .label(label)
@@ -125,5 +143,14 @@ fn nav_item(key: &'static str, label: &'static str, on: bool) -> El {
         .radius(RADIUS_CONTROL)
         .fill(fill)
         .hover(p.raised)
-        .child(text(label).font(theme::UI_MED).color(ink))
+        .justify_between()
+        .child(text(label).font(theme::UI_MED).color(ink));
+    match count {
+        Some(n) => item.child(
+            text(format::count(n as u64))
+                .font(theme::MONO)
+                .color(p.muted),
+        ),
+        None => item,
+    }
 }

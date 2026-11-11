@@ -17,7 +17,11 @@ dv-scan = { path = "../dv-scan" }
 dv-drives = { path = "../dv-drives" }
 dv-preview = { path = "../dv-preview" }
 dv-cache = { path = "../dv-cache" }
+blake3 = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }
 image = { workspace = true }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Time"] }

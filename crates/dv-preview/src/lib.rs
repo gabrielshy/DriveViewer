@@ -44,6 +44,7 @@ impl From<std::io::Error> for PreviewError {
 
 pub mod thumb;
 
+pub use exif::CameraInfo;
 pub use thumb::{THUMB_LONG_EDGE, THUMB_QUALITY, TILE_LONG_EDGE, Thumb};
 
 use std::path::Path;
@@ -73,6 +74,28 @@ pub fn for_file(path: &Path, kind: Kind) -> Result<Thumb, PreviewError> {
         }
         Kind::Video => video::thumbnail(path, THUMB_LONG_EDGE),
     }
+}
+
+/// Camera, lens and software from a file's EXIF. Reads only the head of the file (1 MiB of
+/// an ARW, 256 KiB of a JPG); unparseable content gives the default, only IO fails.
+///
+/// The read is partial: an IFD (or string) that lies beyond those windows cannot be seen
+/// and yields the default for that field, or for the whole result if IFD0 is out of range.
+pub fn camera_info(path: &Path, kind: Kind) -> Result<CameraInfo, PreviewError> {
+    use std::io::Read;
+    let limit: u64 = match kind {
+        Kind::Raw => 1024 * 1024,
+        Kind::Photo => 256 * 1024,
+        Kind::Video => return Ok(CameraInfo::default()),
+    };
+    let mut head = Vec::new();
+    std::fs::File::open(path)?
+        .take(limit)
+        .read_to_end(&mut head)?;
+    Ok(match kind {
+        Kind::Raw => exif::camera_info_from_tiff(&head),
+        _ => exif::camera_info_from_jpeg(&head),
+    })
 }
 
 #[cfg(test)]
@@ -107,5 +130,63 @@ mod tests {
         std::fs::write(&p, data).unwrap();
         let t = for_file(&p, Kind::Raw).unwrap();
         assert_eq!((t.width, t.height), (200, 400));
+    }
+
+    fn sample_tiff() -> Vec<u8> {
+        // II, 42, IFD0 at 8 with one inline Make "SONY" is too long for inline; use "AB".
+        let mut t = b"II".to_vec();
+        t.extend_from_slice(&42u16.to_le_bytes());
+        t.extend_from_slice(&8u32.to_le_bytes());
+        t.extend_from_slice(&1u16.to_le_bytes());
+        t.extend_from_slice(&0x010Fu16.to_le_bytes());
+        t.extend_from_slice(&2u16.to_le_bytes());
+        t.extend_from_slice(&3u32.to_le_bytes());
+        t.extend_from_slice(b"AB\0\0");
+        t.extend_from_slice(&0u32.to_le_bytes());
+        t
+    }
+
+    fn make_ab() -> CameraInfo {
+        CameraInfo {
+            make: Some("AB".into()),
+            ..CameraInfo::default()
+        }
+    }
+
+    #[test]
+    fn camera_info_reads_a_raw_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("a.ARW");
+        std::fs::write(&p, sample_tiff()).unwrap();
+        assert_eq!(camera_info(&p, Kind::Raw).unwrap(), make_ab());
+    }
+
+    #[test]
+    fn camera_info_reads_a_photo_file() {
+        let mut seg = b"Exif\0\0".to_vec();
+        seg.extend_from_slice(&sample_tiff());
+        let mut j = vec![0xFF, 0xD8, 0xFF, 0xE1];
+        j.extend_from_slice(&((seg.len() + 2) as u16).to_be_bytes());
+        j.extend_from_slice(&seg);
+        j.extend_from_slice(&[0xFF, 0xD9]);
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("a.jpg");
+        std::fs::write(&p, j).unwrap();
+        assert_eq!(camera_info(&p, Kind::Photo).unwrap(), make_ab());
+    }
+
+    #[test]
+    fn camera_info_for_video_is_default_without_touching_the_file() {
+        assert_eq!(
+            camera_info(Path::new("does-not-exist.mp4"), Kind::Video).unwrap(),
+            CameraInfo::default()
+        );
+    }
+
+    #[test]
+    fn camera_info_of_a_missing_file_is_an_io_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let r = camera_info(&dir.path().join("nope.ARW"), Kind::Raw);
+        assert!(matches!(r, Err(PreviewError::Io(_))), "{r:?}");
     }
 }

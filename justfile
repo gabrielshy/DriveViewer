@@ -32,3 +32,14 @@ warm:
 # Scripted arrival and removal with a `subst` drive (needs Windows; about 40 s).
 accept:
     powershell -ExecutionPolicy Bypass -File tests/acceptance/subst-arrival.ps1
+
+# Project screen and stars on the real drive (F:, the 4TB SanDisk): opens Dance Night, stars two
+# RAW files, checks they lead the picks and the Starred screen after a restart, then unstars them.
+# About five minutes. Exits 2 when F: is not attached.
+accept-project:
+    powershell -ExecutionPolicy Bypass -File tests/acceptance/project-stars.ps1
+
+# The same checks on a generated stand-in drive (12 JPEGs in a temp folder, subst to Q..Z).
+# About four minutes; removes the subst, the folder and the test stars when done.
+accept-project-standin:
+    powershell -ExecutionPolicy Bypass -File tests/acceptance/project-stars.ps1 -StandIn

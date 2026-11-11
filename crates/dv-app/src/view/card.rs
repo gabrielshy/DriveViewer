@@ -2,7 +2,7 @@ use dv_scan::Project;
 use rune::{El, SurfaceFit, col, el, row, text};
 
 use crate::format;
-use crate::state::{State, ThumbState};
+use crate::state::{State, ThumbState, open_project};
 use crate::theme::{self, RADIUS_CARD, palette};
 
 /// "2026.10.24 Dance Night" shows as "Dance Night"; a name without a date is unchanged.
@@ -123,8 +123,12 @@ pub fn card(s: &State, serial: u32, bucket_name: &str, p: &Project) -> El {
         )
         .child(stats);
 
+    let path = p.path.clone();
     col()
         .key(format!("card-{:08X}-{}-{}", serial, bucket_name, p.name))
+        .on_press(move |s: &mut State| {
+            open_project(s, serial, &path);
+        })
         .role("button")
         .label(display_name(p))
         .grow(1.0)

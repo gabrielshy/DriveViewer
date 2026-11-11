@@ -42,6 +42,8 @@ pub struct Palette {
     /// Two neutral tones for the tiles that stand in for thumbnails until Milestone 2.
     pub tile_a: Color,
     pub tile_b: Color,
+    /// The translucent dark fill of controls laid over a thumbnail (the star button).
+    pub overlay: Color,
 }
 
 pub fn palette() -> &'static Palette {
@@ -60,7 +62,13 @@ pub fn palette() -> &'static Palette {
         accent_border: c("#4A3A22"),
         tile_a: c("#242424"),
         tile_b: c("#2A2A2A"),
+        overlay: c("#161616").alpha(0.72),
     })
+}
+
+/// The five gray steps of a proportional bar (the Project rail's "Inside" bar), darkest last.
+pub fn bar_grays() -> [Color; 5] {
+    ["#6A6763", "#5B5955", "#4E4C49", "#434240", "#3A3938"].map(c)
 }
 
 pub const RADIUS_CONTROL: f32 = 3.0;

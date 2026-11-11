@@ -1,7 +1,7 @@
 //! The preview pipeline: a small pool of worker threads that turns files into tiles, picks
 //! first, everything else after. Plain Rust, no Rune: the UI only sees `PreviewMsg`.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
@@ -24,6 +24,8 @@ pub struct PreviewJob {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tier {
+    /// Asked for right now (a star, an opened project): ahead of everything else.
+    Demand,
     Picks,
     Rest,
 }
@@ -40,14 +42,18 @@ pub struct PreviewMsg {
     pub serial: u32,
     pub rel_path: PathBuf,
     pub tier: Tier,
-    /// `Ok(Some(tile))` for picks; `Ok(None)` for a Rest-tier file that is now cached (the UI
+    /// `Ok(Some(tile))` for demand and picks; `Ok(None)` for a Rest-tier file that is now cached (the UI
     /// does not show those yet, so no tile is decoded); `Err` when no preview could be made.
     pub result: Result<Option<Tile>, String>,
 }
 
 struct Queues {
+    demand: VecDeque<PreviewJob>,
     picks: VecDeque<PreviewJob>,
     rest: VecDeque<PreviewJob>,
+    /// `(serial, rel_path)` of every job in the three queues, with the tier it waits in; a
+    /// worker removes the key when it takes the job, so a file is queued at most once.
+    queued: HashMap<(u32, PathBuf), Tier>,
     picks_submitted: usize,
     picks_done: usize,
     picks_started: Option<Instant>,
@@ -98,8 +104,10 @@ impl Pipeline {
     ) -> Pipeline {
         let shared = Arc::new(Shared {
             queues: Mutex::new(Queues {
+                demand: VecDeque::new(),
                 picks: VecDeque::new(),
                 rest: VecDeque::new(),
+                queued: HashMap::new(),
                 picks_submitted: 0,
                 picks_done: 0,
                 picks_started: None,
@@ -141,38 +149,75 @@ impl Pipeline {
         }
     }
 
-    /// Queues `jobs` and wakes every worker: one that skipped a video job must re-check.
+    /// Queues `jobs` and wakes every worker: one that skipped a video job must re-check. A job
+    /// whose file is already queued is skipped, except that a Demand or Picks job takes over a
+    /// queued Rest job for the same file (a Rest result carries no tile, and both want one).
+    /// Promotions are collected and removed from the Rest queue in one pass per call. A Demand
+    /// batch goes to the front of the Demand queue, in its own order: the newest ask is what
+    /// the screen shows now.
     pub fn submit(&self, tier: Tier, jobs: Vec<PreviewJob>) {
         let mut q = self.shared.queues.lock().unwrap();
+        let mut fresh = Vec::with_capacity(jobs.len());
+        let mut promoted: HashMap<u32, HashSet<PathBuf>> = HashMap::new();
+        for j in jobs {
+            let key = (j.serial, j.entry.rel_path.clone());
+            match q.queued.get_mut(&key) {
+                // Already queued as Demand or Picks (both yield a tile), or a Rest resubmit.
+                Some(_) if tier == Tier::Rest => continue,
+                Some(t) if *t != Tier::Rest => continue,
+                Some(t) => {
+                    *t = tier;
+                    promoted.entry(key.0).or_default().insert(key.1);
+                }
+                None => {
+                    q.queued.insert(key, tier);
+                }
+            }
+            fresh.push(j);
+        }
+        if !promoted.is_empty() {
+            q.rest.retain(|r| {
+                !promoted
+                    .get(&r.serial)
+                    .is_some_and(|set| set.contains(&r.entry.rel_path))
+            });
+        }
         match tier {
+            Tier::Demand => {
+                for j in fresh.into_iter().rev() {
+                    q.demand.push_front(j);
+                }
+            }
             Tier::Picks => {
-                q.picks_submitted += jobs.len();
-                if q.picks_started.is_none() && !jobs.is_empty() {
+                q.picks_submitted += fresh.len();
+                if q.picks_started.is_none() && !fresh.is_empty() {
                     q.picks_started = Some(Instant::now());
                 }
-                q.picks.extend(jobs);
+                q.picks.extend(fresh);
             }
-            Tier::Rest => q.rest.extend(jobs),
+            Tier::Rest => q.rest.extend(fresh),
         }
         drop(q);
         self.shared.ready.notify_all();
     }
 
-    /// `(picks, rest)` jobs not yet taken by a worker.
-    pub fn pending(&self) -> (usize, usize) {
+    /// `(demand, picks, rest)` jobs not yet taken by a worker.
+    pub fn pending(&self) -> (usize, usize, usize) {
         let q = self.shared.queues.lock().unwrap();
-        (q.picks.len(), q.rest.len())
+        (q.demand.len(), q.picks.len(), q.rest.len())
     }
 
     /// Drops every queued job for `serial`. Running jobs finish; their results arrive and the
     /// state layer decides what to do with them.
     pub fn cancel(&self, serial: u32) {
         let mut q = self.shared.queues.lock().unwrap();
+        q.demand.retain(|j| j.serial != serial);
         let before = q.picks.len();
         q.picks.retain(|j| j.serial != serial);
         let removed_picks = before - q.picks.len();
         q.picks_submitted = q.picks_submitted.saturating_sub(removed_picks);
         q.rest.retain(|j| j.serial != serial);
+        q.queued.retain(|(s, _), _| *s != serial);
         if q.picks_submitted == q.picks_done {
             q.picks_submitted = 0;
             q.picks_done = 0;
@@ -229,7 +274,7 @@ impl Drop for Pipeline {
     }
 }
 
-/// The next job for worker `worker_index`: picks first, then rest. A worker at or beyond
+/// The next job for worker `worker_index`: demand first, then picks, then rest. A worker at or beyond
 /// `video_workers` skips video jobs and takes the first non-video one instead; with only
 /// videos queued it waits for the next submit.
 fn next_job(shared: &Shared, worker_index: usize) -> Option<(Tier, PreviewJob)> {
@@ -255,18 +300,25 @@ fn next_job(shared: &Shared, worker_index: usize) -> Option<(Tier, PreviewJob)> 
 }
 
 fn take_job(q: &mut Queues, takes_video: bool) -> Option<(Tier, PreviewJob)> {
-    if takes_video {
-        if let Some(j) = q.picks.pop_front() {
-            return Some((Tier::Picks, j));
+    let found = take_from_queues(q, takes_video)?;
+    q.queued
+        .remove(&(found.1.serial, found.1.entry.rel_path.clone()));
+    Some(found)
+}
+
+fn take_from_queues(q: &mut Queues, takes_video: bool) -> Option<(Tier, PreviewJob)> {
+    let takes = |j: &PreviewJob| takes_video || j.entry.kind != FileKind::Video;
+    for tier in [Tier::Demand, Tier::Picks, Tier::Rest] {
+        let queue = match tier {
+            Tier::Demand => &mut q.demand,
+            Tier::Picks => &mut q.picks,
+            Tier::Rest => &mut q.rest,
+        };
+        if let Some(i) = queue.iter().position(takes) {
+            return queue.remove(i).map(|j| (tier, j));
         }
-        return q.rest.pop_front().map(|j| (Tier::Rest, j));
     }
-    let not_video = |j: &PreviewJob| j.entry.kind != FileKind::Video;
-    if let Some(i) = q.picks.iter().position(not_video) {
-        return q.picks.remove(i).map(|j| (Tier::Picks, j));
-    }
-    let i = q.rest.iter().position(not_video)?;
-    q.rest.remove(i).map(|j| (Tier::Rest, j))
+    None
 }
 
 fn finish_pick(shared: &Shared) {
@@ -340,7 +392,7 @@ fn worker(
     }
 }
 
-/// Picks get a tile; Rest-tier files are only cached (`Ok(None)`). Only errors that say
+/// Demand and picks get a tile; Rest-tier files are only cached (`Ok(None)`). Only errors that say
 /// something about the file itself are remembered as failed: an IO error (a yanked drive, a
 /// file that vanished) is reported but not recorded, so the next run tries again.
 fn make_tile(
@@ -360,7 +412,7 @@ fn make_tile(
         size: job.entry.size,
         modified: job.entry.modified,
     };
-    let want_tile = tier == Tier::Picks;
+    let want_tile = matches!(tier, Tier::Demand | Tier::Picks);
 
     if let Some(c) = cache.as_deref() {
         let found = c.lookup(&key).unwrap_or_else(|e| {
@@ -553,7 +605,7 @@ mod tests {
             Tier::Picks,
             vec![job(drive.path(), "pick.jpg", FileKind::Photo)],
         );
-        assert_eq!(pipe.pending(), (1, 6));
+        assert_eq!(pipe.pending(), (0, 1, 6));
         pipe.resume_for_test();
         let msgs = collect(&rx, 7);
         assert_eq!(
@@ -711,8 +763,10 @@ mod tests {
     #[test]
     fn a_non_video_worker_skips_a_queued_video_for_the_photo_behind_it() {
         let mut q = Queues {
+            demand: VecDeque::new(),
             picks: VecDeque::new(),
             rest: VecDeque::new(),
+            queued: HashMap::new(),
             picks_submitted: 0,
             picks_done: 0,
             picks_started: None,
@@ -729,6 +783,172 @@ mod tests {
         assert!(take_job(&mut q, false).is_none(), "only a video is left");
         let (_, j) = take_job(&mut q, true).unwrap();
         assert_eq!(j.entry.kind, FileKind::Video);
+    }
+
+    #[test]
+    fn demand_jobs_run_before_picks_and_are_deduplicated() {
+        let drive = tempfile::tempdir().unwrap();
+        let cache_dir = tempfile::tempdir().unwrap();
+        std::fs::write(drive.path().join("a.jpg"), jpg_bytes(400, 300)).unwrap();
+        std::fs::write(drive.path().join("b.jpg"), jpg_bytes(400, 300)).unwrap();
+        let (tx, rx) = mpsc::channel();
+        let wake: Wake = Arc::new(|| {});
+        let pipe = Pipeline::start(cache_dir.path().to_path_buf(), 1, tx, wake);
+        pipe.pause_for_test();
+        pipe.submit(
+            Tier::Picks,
+            vec![job(drive.path(), "a.jpg", FileKind::Photo)],
+        );
+        pipe.submit(
+            Tier::Demand,
+            vec![job(drive.path(), "b.jpg", FileKind::Photo)],
+        );
+        pipe.submit(
+            Tier::Demand,
+            vec![job(drive.path(), "b.jpg", FileKind::Photo)],
+        );
+        assert_eq!(pipe.pending(), (1, 1, 0));
+        pipe.resume_for_test();
+        let msgs = collect(&rx, 2);
+        assert_eq!(msgs.len(), 2);
+        assert_eq!(msgs[0].rel_path, PathBuf::from("b.jpg"));
+        assert_eq!(msgs[0].tier, Tier::Demand);
+        assert!(
+            matches!(msgs[0].result, Ok(Some(_))),
+            "demand carries a tile"
+        );
+        assert_eq!(msgs[1].rel_path, PathBuf::from("a.jpg"));
+        assert!(
+            rx.recv_timeout(Duration::from_millis(300)).is_err(),
+            "the duplicate demand job never ran"
+        );
+        // Once taken, the key may be queued again.
+        pipe.pause_for_test();
+        pipe.submit(
+            Tier::Demand,
+            vec![job(drive.path(), "b.jpg", FileKind::Photo)],
+        );
+        assert_eq!(pipe.pending(), (1, 0, 0));
+        pipe.cancel(0xF00D_CAFE);
+        assert_eq!(pipe.pending(), (0, 0, 0), "cancel clears demand too");
+        pipe.resume_for_test();
+        pipe.shutdown();
+    }
+
+    #[test]
+    fn demand_promotes_a_job_queued_in_rest() {
+        let drive = tempfile::tempdir().unwrap();
+        let cache_dir = tempfile::tempdir().unwrap();
+        std::fs::write(drive.path().join("r.jpg"), jpg_bytes(400, 300)).unwrap();
+        let (tx, rx) = mpsc::channel();
+        let wake: Wake = Arc::new(|| {});
+        let pipe = Pipeline::start(cache_dir.path().to_path_buf(), 1, tx, wake);
+        pipe.pause_for_test();
+        pipe.submit(
+            Tier::Rest,
+            vec![job(drive.path(), "r.jpg", FileKind::Photo)],
+        );
+        pipe.submit(
+            Tier::Demand,
+            vec![job(drive.path(), "r.jpg", FileKind::Photo)],
+        );
+        assert_eq!(pipe.pending(), (1, 0, 0), "moved from rest to demand");
+        pipe.resume_for_test();
+        let msgs = collect(&rx, 1);
+        assert_eq!(msgs[0].tier, Tier::Demand);
+        assert!(matches!(msgs[0].result, Ok(Some(_))));
+        pipe.shutdown();
+    }
+
+    #[test]
+    fn many_demand_promotions_out_of_a_large_rest_queue() {
+        let drive = tempfile::tempdir().unwrap();
+        let cache_dir = tempfile::tempdir().unwrap();
+        let (tx, _rx) = mpsc::channel();
+        let wake: Wake = Arc::new(|| {});
+        let pipe = Pipeline::start(cache_dir.path().to_path_buf(), 1, tx, wake);
+        pipe.pause_for_test();
+        let jobs: Vec<PreviewJob> = (0..5000)
+            .map(|i| {
+                let mut j = fake_video(drive.path(), &format!("r{i:05}.jpg"));
+                j.entry.kind = FileKind::Photo;
+                j
+            })
+            .collect();
+        pipe.submit(Tier::Rest, jobs.clone());
+        assert_eq!(pipe.pending(), (0, 0, 5000));
+        pipe.submit(Tier::Demand, jobs[1000..1200].to_vec());
+        assert_eq!(pipe.pending(), (200, 0, 4800));
+        pipe.cancel(0xF00D_CAFE);
+        pipe.resume_for_test();
+        pipe.shutdown();
+    }
+
+    #[test]
+    fn a_newer_demand_batch_runs_first_in_its_own_order() {
+        let drive = tempfile::tempdir().unwrap();
+        let cache_dir = tempfile::tempdir().unwrap();
+        let (tx, _rx) = mpsc::channel();
+        let wake: Wake = Arc::new(|| {});
+        let pipe = Pipeline::start(cache_dir.path().to_path_buf(), 1, tx, wake);
+        pipe.pause_for_test();
+        let j = |n: &str| {
+            let mut j = fake_video(drive.path(), n);
+            j.entry.kind = FileKind::Photo;
+            j
+        };
+        pipe.submit(Tier::Demand, vec![j("a.jpg"), j("b.jpg")]);
+        pipe.submit(Tier::Demand, vec![j("c.jpg"), j("d.jpg")]);
+        let order: Vec<PathBuf> = {
+            let q = pipe.shared.queues.lock().unwrap();
+            q.demand.iter().map(|j| j.entry.rel_path.clone()).collect()
+        };
+        assert_eq!(
+            order,
+            ["c.jpg", "d.jpg", "a.jpg", "b.jpg"].map(PathBuf::from)
+        );
+        pipe.cancel(0xF00D_CAFE);
+        pipe.resume_for_test();
+        pipe.shutdown();
+    }
+
+    #[test]
+    fn picks_promote_a_job_queued_in_rest() {
+        let drive = tempfile::tempdir().unwrap();
+        let cache_dir = tempfile::tempdir().unwrap();
+        std::fs::write(drive.path().join("r.jpg"), jpg_bytes(400, 300)).unwrap();
+        let (tx, rx) = mpsc::channel();
+        let wake: Wake = Arc::new(|| {});
+        let pipe = Pipeline::start(cache_dir.path().to_path_buf(), 1, tx, wake);
+        pipe.pause_for_test();
+        pipe.submit(
+            Tier::Rest,
+            vec![job(drive.path(), "r.jpg", FileKind::Photo)],
+        );
+        pipe.submit(
+            Tier::Picks,
+            vec![job(drive.path(), "r.jpg", FileKind::Photo)],
+        );
+        assert_eq!(pipe.pending(), (0, 1, 0), "moved from rest to picks");
+        // A second Picks or a Rest submit of the same file is skipped.
+        pipe.submit(
+            Tier::Picks,
+            vec![job(drive.path(), "r.jpg", FileKind::Photo)],
+        );
+        pipe.submit(
+            Tier::Rest,
+            vec![job(drive.path(), "r.jpg", FileKind::Photo)],
+        );
+        assert_eq!(pipe.pending(), (0, 1, 0));
+        pipe.resume_for_test();
+        let msgs = collect(&rx, 1);
+        assert_eq!(msgs[0].tier, Tier::Picks);
+        assert!(matches!(msgs[0].result, Ok(Some(_))));
+        assert!(
+            rx.recv_timeout(Duration::from_millis(300)).is_err(),
+            "the file ran once"
+        );
+        pipe.shutdown();
     }
 
     #[test]
@@ -750,9 +970,9 @@ mod tests {
         c.serial = 1;
         pipe.submit(Tier::Picks, vec![a, b]);
         pipe.submit(Tier::Rest, vec![c]);
-        assert_eq!(pipe.pending(), (2, 1));
+        assert_eq!(pipe.pending(), (0, 2, 1));
         pipe.cancel(1);
-        assert_eq!(pipe.pending(), (1, 0));
+        assert_eq!(pipe.pending(), (0, 1, 0));
         pipe.resume_for_test();
         pipe.shutdown();
     }
