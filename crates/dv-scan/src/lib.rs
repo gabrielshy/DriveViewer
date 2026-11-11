@@ -8,7 +8,7 @@ pub mod tree;
 
 pub use analyze::{
     Compare, DUMP_BUCKET, DumpDay, DupGroup, Housekeeping, Overlap, compare, dump_days,
-    dump_overlap, housekeeping, name_size_groups, size_only_candidates,
+    dump_overlap, hash_candidates, housekeeping, name_size_groups,
 };
 pub use date::{Date, date_in_name};
 pub use kind::{FileKind, kind_of};

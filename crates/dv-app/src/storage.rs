@@ -1,9 +1,10 @@
 //! The Storage screen's model, per drive: the treemap layout, the largest projects, dump days
-//! that overlap a project, duplicate groups (tier 1 by name and size, merged with verified tier 2
-//! by head-and-tail hash) and housekeeping flags. Pure: everything is computed from the tree in
-//! memory, so it may run on the UI thread.
+//! that overlap a project, duplicate groups and housekeeping flags. Duplicates come in two lists:
+//! `checked` groups, whose files hashed equal by start, end and size (the only ones counted as
+//! recoverable), and `unchecked` same-name same-size groups still waiting for hashes. Pure:
+//! everything is computed from the tree in memory, so it may run on the UI thread.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -196,10 +197,14 @@ pub struct StorageModel {
     pub overlaps: Vec<Overlap>,
     /// The Compare panel's result, for the dump day of that date.
     pub compare: Option<(Date, Compare)>,
-    /// Tier 1 at first; verified tier-2 groups join as hashing completes. Sorted by reclaimable
-    /// bytes descending.
-    pub groups: Vec<DupGroup>,
-    /// Tier-2 candidate files not yet hashed.
+    /// Groups whose files all hashed equal (start, end and size). The only groups counted as
+    /// recoverable. Sorted by reclaimable bytes descending.
+    pub checked: Vec<DupGroup>,
+    /// Same-name same-size groups still waiting for their hashes, or with a member that could
+    /// not be read. Never counted as recoverable. Sorted like `checked`. No file is in two
+    /// groups across `checked` and `unchecked`.
+    pub unchecked: Vec<DupGroup>,
+    /// Candidate files not yet hashed.
     pub candidates_pending: usize,
     pub housekeeping: Housekeeping,
 }
@@ -217,7 +222,8 @@ impl StorageModel {
             largest: largest(tree),
             overlaps,
             compare: None,
-            groups: name_size_groups(tree),
+            checked: Vec::new(),
+            unchecked: name_size_groups(tree),
             candidates_pending: 0,
             housekeeping: housekeeping(tree),
         })
@@ -234,9 +240,21 @@ pub fn sort_groups(groups: &mut [DupGroup]) {
     });
 }
 
-/// The verified groups in one fully hashed candidate set: files with equal hashes, two or more
+impl StorageModel {
+    /// Bytes freed by keeping one copy of every checked group. Unchecked groups never count.
+    pub fn recoverable(&self) -> u64 {
+        self.checked.iter().map(DupGroup::reclaimable).sum()
+    }
+
+    /// Every listed group, checked first.
+    pub fn all_groups(&self) -> impl Iterator<Item = &DupGroup> {
+        self.checked.iter().chain(self.unchecked.iter())
+    }
+}
+
+/// The checked groups in one fully hashed candidate set: files with equal hashes, two or more
 /// per group, paths sorted. Files whose hash failed (`None`) or is missing join no group.
-pub fn verified_groups(
+pub fn checked_groups(
     set: &[FileEntry],
     hashes: &HashMap<PathBuf, Option<[u8; 32]>>,
 ) -> Vec<DupGroup> {
@@ -260,27 +278,59 @@ pub fn verified_groups(
         .collect()
 }
 
-/// Adds verified groups to `groups`, dropping each unverified group whose files a verified
-/// group already holds (same-name copies that also matched a differently named file), and
-/// re-sorts.
-pub fn merge_verified(groups: &mut Vec<DupGroup>, verified: Vec<DupGroup>) {
-    if verified.is_empty() {
+/// Applies the candidate sets in `completed` (fully hashed in `run`) to the model, in one pass:
+/// their equal-hash groups join `checked`; every unchecked group loses the files that are now in
+/// a checked group; an unchecked group whose files all lie in completed sets stays only while
+/// two or more files remain and one of them could not be read (its hashes are known, so a group
+/// of readable files that did not all match is refuted and removed). Both lists are re-sorted
+/// once. Cost: one pass over the unchecked groups plus the completed sets' files.
+pub(crate) fn settle(model: &mut StorageModel, run: &HashRun, completed: &[usize]) {
+    if completed.is_empty() {
         return;
     }
-    groups.retain(|g| {
-        g.verified
-            || !verified.iter().any(|v| {
-                g.files
-                    .iter()
-                    .all(|f| v.files.iter().any(|x| x.rel_path == f.rel_path))
-            })
-    });
-    groups.extend(verified);
-    sort_groups(groups);
+    let fresh: Vec<DupGroup> = completed
+        .iter()
+        .flat_map(|&i| checked_groups(&run.sets[i], &run.results))
+        .collect();
+    let done: HashSet<usize> = completed.iter().copied().collect();
+    {
+        let in_checked: HashSet<&Path> = fresh
+            .iter()
+            .flat_map(|g| g.files.iter().map(|f| f.rel_path.as_path()))
+            .collect();
+        model.unchecked.retain_mut(|g| {
+            let covered = g.files.iter().all(|f| {
+                run.set_of
+                    .get(&f.rel_path)
+                    .is_some_and(|i| done.contains(i))
+            });
+            g.files
+                .retain(|f| !in_checked.contains(f.rel_path.as_path()));
+            let unreadable = g
+                .files
+                .iter()
+                .any(|f| matches!(run.results.get(&f.rel_path), Some(None)));
+            g.files.len() >= 2 && (!covered || unreadable)
+        });
+    }
+    model.checked.extend(fresh);
+    sort_groups(&mut model.checked);
+    sort_groups(&mut model.unchecked);
 }
 
-/// One drive's tier-2 hashing: the candidate sets submitted on its latest scan, and the result
-/// per file as it lands.
+/// What `HashRun::record` did with one result.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Recorded {
+    /// Unknown file, or already resolved.
+    Ignored,
+    /// Stored; its set still waits for other files.
+    Stored,
+    /// Stored, and it was the last open file of this set.
+    Completed(usize),
+}
+
+/// One drive's hashing: the candidate sets submitted on its latest scan, and the result per
+/// file as it lands.
 #[derive(Debug)]
 pub(crate) struct HashRun {
     pub sets: Vec<Vec<FileEntry>>,
@@ -310,20 +360,21 @@ impl HashRun {
         }
     }
 
-    /// Records one file's result. Returns the verified groups of its set once the set is
-    /// fully resolved, or `None` when the file is unknown or already resolved.
-    pub fn record(&mut self, rel_path: PathBuf, hash: Option<[u8; 32]>) -> Option<Vec<DupGroup>> {
-        let set = *self.set_of.get(&rel_path)?;
+    /// Records one file's result (`None` when it could not be hashed).
+    pub fn record(&mut self, rel_path: PathBuf, hash: Option<[u8; 32]>) -> Recorded {
+        let Some(&set) = self.set_of.get(&rel_path) else {
+            return Recorded::Ignored;
+        };
         if self.results.contains_key(&rel_path) {
-            return None;
+            return Recorded::Ignored;
         }
         self.results.insert(rel_path, hash);
         self.open[set] -= 1;
-        Some(if self.open[set] == 0 {
-            verified_groups(&self.sets[set], &self.results)
+        if self.open[set] == 0 {
+            Recorded::Completed(set)
         } else {
-            Vec::new()
-        })
+            Recorded::Stored
+        }
     }
 }
 
@@ -491,28 +542,16 @@ mod tests {
     }
 
     #[test]
-    fn verified_groups_need_two_equal_hashes() {
+    fn checked_groups_need_two_equal_hashes() {
         let set = vec![file("a.ARW", 5), file("b.ARW", 5), file("c.ARW", 5)];
         let mut run = HashRun::new(vec![set]);
-        assert_eq!(
-            run.record(PathBuf::from("a.ARW"), Some([1; 32])),
-            Some(vec![])
-        );
-        assert_eq!(
-            run.record(PathBuf::from("a.ARW"), Some([1; 32])),
-            None,
-            "twice"
-        );
-        assert_eq!(
-            run.record(PathBuf::from("zzz"), Some([1; 32])),
-            None,
-            "unknown"
-        );
-        assert_eq!(
-            run.record(PathBuf::from("b.ARW"), Some([2; 32])),
-            Some(vec![])
-        );
-        let groups = run.record(PathBuf::from("c.ARW"), Some([1; 32])).unwrap();
+        let rec = |run: &mut HashRun, p: &str, h: u8| run.record(PathBuf::from(p), Some([h; 32]));
+        assert_eq!(rec(&mut run, "a.ARW", 1), Recorded::Stored);
+        assert_eq!(rec(&mut run, "a.ARW", 1), Recorded::Ignored, "twice");
+        assert_eq!(rec(&mut run, "zzz", 1), Recorded::Ignored, "unknown");
+        assert_eq!(rec(&mut run, "b.ARW", 2), Recorded::Stored);
+        assert_eq!(rec(&mut run, "c.ARW", 1), Recorded::Completed(0));
+        let groups = checked_groups(&run.sets[0], &run.results);
         assert_eq!(groups.len(), 1);
         assert!(groups[0].verified);
         let names: Vec<&Path> = groups[0]
@@ -523,25 +562,165 @@ mod tests {
         assert_eq!(names, vec![Path::new("a.ARW"), Path::new("c.ARW")]);
     }
 
+    fn group(files: &[&str], size: u64) -> DupGroup {
+        DupGroup {
+            size,
+            files: files.iter().map(|f| file(f, size)).collect(),
+            verified: false,
+        }
+    }
+
+    /// A model holding only `unchecked`, as `StorageModel::build` leaves it.
+    fn model(unchecked: Vec<DupGroup>) -> StorageModel {
+        StorageModel {
+            serial: 1,
+            total: 0,
+            used: 0,
+            columns: Vec::new(),
+            largest: Vec::new(),
+            overlaps: Vec::new(),
+            compare: None,
+            checked: Vec::new(),
+            unchecked,
+            candidates_pending: 0,
+            housekeeping: Housekeeping {
+                empty_dirs: Vec::new(),
+                orphan_sidecars: Vec::new(),
+                loose_files: Vec::new(),
+                raw_without_edits: Vec::new(),
+            },
+        }
+    }
+
+    /// Records `results` (path, hash; `None` for a failed read) and settles the completed sets.
+    fn run_all(m: &mut StorageModel, sets: Vec<Vec<FileEntry>>, results: &[(&str, Option<u8>)]) {
+        let mut run = HashRun::new(sets);
+        let mut completed = Vec::new();
+        for (p, h) in results {
+            if let Recorded::Completed(i) = run.record(PathBuf::from(p), h.map(|b| [b; 32])) {
+                completed.push(i);
+            }
+        }
+        settle(m, &run, &completed);
+    }
+
+    fn assert_each_file_in_one_group(m: &StorageModel) {
+        let mut seen = HashSet::new();
+        for g in m.all_groups() {
+            for f in &g.files {
+                assert!(seen.insert(f.rel_path.clone()), "{:?} twice", f.rel_path);
+            }
+        }
+    }
+
     #[test]
-    fn merging_drops_tier_one_groups_a_verified_group_covers() {
-        let tier1 = DupGroup {
-            size: 5,
-            files: vec![file("x\\a.ARW", 5), file("y\\a.ARW", 5)],
-            verified: false,
-        };
-        let other = DupGroup {
-            size: 100,
-            files: vec![file("p.ARW", 100), file("q\\p.ARW", 100)],
-            verified: false,
-        };
-        let mut groups = vec![other.clone(), tier1];
-        let v = DupGroup {
-            size: 5,
-            files: vec![file("b.ARW", 5), file("x\\a.ARW", 5), file("y\\a.ARW", 5)],
-            verified: true,
-        };
-        merge_verified(&mut groups, vec![v.clone()]);
-        assert_eq!(groups, vec![other, v]);
+    fn a_same_name_pair_whose_hashes_differ_is_removed_and_not_counted() {
+        let pair = group(&["x\\a.ARW", "y\\a.ARW"], 5);
+        let mut m = model(vec![pair.clone()]);
+        assert_eq!(m.recoverable(), 0, "unchecked never counts");
+        run_all(
+            &mut m,
+            vec![pair.files.clone()],
+            &[("x\\a.ARW", Some(1)), ("y\\a.ARW", Some(2))],
+        );
+        assert!(m.checked.is_empty());
+        assert!(m.unchecked.is_empty(), "refuted: gone entirely");
+        assert_eq!(m.recoverable(), 0);
+    }
+
+    #[test]
+    fn a_group_of_three_with_two_matching_becomes_a_checked_pair() {
+        let three = group(&["x\\a.ARW", "y\\a.ARW", "z\\a.ARW"], 5);
+        let mut m = model(vec![three.clone()]);
+        run_all(
+            &mut m,
+            vec![three.files.clone()],
+            &[
+                ("x\\a.ARW", Some(1)),
+                ("y\\a.ARW", Some(2)),
+                ("z\\a.ARW", Some(1)),
+            ],
+        );
+        assert_eq!(m.checked.len(), 1);
+        let names: Vec<&Path> = m.checked[0]
+            .files
+            .iter()
+            .map(|f| f.rel_path.as_path())
+            .collect();
+        assert_eq!(names, vec![Path::new("x\\a.ARW"), Path::new("z\\a.ARW")]);
+        assert!(m.unchecked.is_empty(), "the odd one leaves");
+        assert_eq!(m.recoverable(), 5);
+    }
+
+    #[test]
+    fn a_file_is_never_in_two_groups_and_only_checked_bytes_count() {
+        // Same-name pair `a` plus a differently named `b` of the same size: `y\a` matches `b`,
+        // `x\a` matches nothing. Another pair `c` of another size is still waiting.
+        let a = group(&["x\\a.ARW", "y\\a.ARW"], 5);
+        let c = group(&["p\\c.ARW", "q\\c.ARW"], 100);
+        let mut m = model(vec![c.clone(), a]);
+        let set5 = vec![file("b.ARW", 5), file("x\\a.ARW", 5), file("y\\a.ARW", 5)];
+        let mut run = HashRun::new(vec![set5, c.files.clone()]);
+        let mut completed = Vec::new();
+        for (p, h) in [("b.ARW", 7u8), ("x\\a.ARW", 1), ("y\\a.ARW", 7)] {
+            if let Recorded::Completed(i) = run.record(PathBuf::from(p), Some([h; 32])) {
+                completed.push(i);
+            }
+        }
+        run.record(PathBuf::from("p\\c.ARW"), Some([9; 32]));
+        settle(&mut m, &run, &completed);
+        assert_eq!(m.checked.len(), 1);
+        let names: Vec<&Path> = m.checked[0]
+            .files
+            .iter()
+            .map(|f| f.rel_path.as_path())
+            .collect();
+        assert_eq!(names, vec![Path::new("b.ARW"), Path::new("y\\a.ARW")]);
+        assert_eq!(m.unchecked, vec![c], "still waiting for q\\c.ARW");
+        assert_each_file_in_one_group(&m);
+        assert_eq!(
+            m.recoverable(),
+            5,
+            "the waiting 100-byte pair is not counted"
+        );
+    }
+
+    #[test]
+    fn an_unreadable_member_keeps_the_rest_unchecked() {
+        let three = group(&["x\\a.ARW", "y\\a.ARW", "z\\a.ARW"], 5);
+        let mut m = model(vec![three.clone()]);
+        run_all(
+            &mut m,
+            vec![three.files.clone()],
+            &[
+                ("x\\a.ARW", Some(1)),
+                ("y\\a.ARW", Some(2)),
+                ("z\\a.ARW", None),
+            ],
+        );
+        assert!(m.checked.is_empty());
+        assert_eq!(
+            m.unchecked.len(),
+            1,
+            "z could not be read: still a candidate"
+        );
+        assert_eq!(m.unchecked[0].files.len(), 3);
+        assert_eq!(m.recoverable(), 0);
+
+        // Two readable matching copies and one unreadable: the pair is checked, the
+        // unreadable file alone is dropped.
+        let mut m = model(vec![three.clone()]);
+        run_all(
+            &mut m,
+            vec![three.files.clone()],
+            &[
+                ("x\\a.ARW", Some(1)),
+                ("y\\a.ARW", Some(1)),
+                ("z\\a.ARW", None),
+            ],
+        );
+        assert_eq!(m.checked.len(), 1);
+        assert!(m.unchecked.is_empty());
+        assert_each_file_in_one_group(&m);
     }
 }

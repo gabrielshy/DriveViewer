@@ -1,4 +1,8 @@
-use dv_app::{ScanStatus, State, View, fixture, open_storage, view};
+use std::path::PathBuf;
+
+use dv_app::{ScanStatus, State, View, apply_hash, fixture, open_storage, start_hashing, view};
+use dv_dupes::HashMsg;
+use dv_scan::{DupGroup, FileEntry, FileKind};
 use rune::{Env, Key, KeyEvent, Runtime};
 
 const SERIAL: u32 = 0xF00D_CAFE;
@@ -92,7 +96,11 @@ fn compare_shows_the_fixture_numbers() {
     // only in the project.
     assert!(text_present(
         &rt,
-        "1 file matches by name and size (52 MB), 2 only in the dump, 5 only in the project"
+        "1 file has the same name and size in the project (52 MB), 2 only in the dump, 5 only in the project"
+    ));
+    assert!(text_present(
+        &rt,
+        "Card dumps from a day that also has a project folder. Compare shows which files have a same-name, same-size copy there."
     ));
     assert!(rt.find("compare-F00DCAFE-2026-10-24-open-dump").is_some());
 }
@@ -114,16 +122,162 @@ fn pressing_the_matched_dump_cell_runs_compare() {
     assert!(rt.find("compare-F00DCAFE-2026-10-24").is_some());
 }
 
+const DANCE_DSC06: &str = "Client Work\\2026.10.24 Dance Night\\RAW\\DSC06.ARW";
+const DUMP_DSC06: &str = "Dump\\2026\\2026-10-24\\DSC06.ARW";
+const RENAMED: &str = "Gym\\Gym Edit Footage\\renamed.ARW";
+const DUP_SIZE: u64 = 52_428_800;
+
+fn every_text(rt: &Runtime<State>) -> String {
+    rt.elements()
+        .iter()
+        .filter_map(|e| e.text.clone())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn assert_unique_keys(rt: &Runtime<State>) {
+    let mut keys: Vec<String> = rt.elements().into_iter().filter_map(|e| e.key).collect();
+    let n = keys.len();
+    keys.sort();
+    keys.dedup();
+    assert_eq!(keys.len(), n, "duplicate element keys");
+}
+
 #[test]
-fn reclaim_lists_the_duplicate() {
+fn reclaim_lists_the_unchecked_pair_without_counting_it() {
     let rt = storage();
-    assert!(text_present(&rt, "Duplicates: 1 group, 52 MB recoverable"));
-    assert!(rt.find("dup-0").is_some());
+    // Hashing never ran on the fixture: the same-name pair is listed but not recoverable.
+    assert!(text_present(&rt, "No checked duplicates yet."));
+    assert!(text_present(
+        &rt,
+        "1 group with the same name and size, not yet checked"
+    ));
+    assert!(!every_text(&rt).contains("recoverable"));
+    assert!(!every_text(&rt).contains("verified by content"));
+    assert!(rt.find(&format!("dup-{DANCE_DSC06}")).is_some());
     assert!(text_present(&rt, "DSC06.ARW"));
-    assert!(text_present(&rt, "same name and size"));
-    assert!(text_present(&rt, "Client Work / Dance Night"));
-    assert!(text_present(&rt, "Dump / 2026"));
+    assert!(text_present(&rt, "same name and size, not checked"));
+    assert!(text_present(&rt, "Client Work / Dance Night / RAW"));
+    assert!(text_present(&rt, "Dump / 2026 / 2026-10-24"));
     assert_eq!(keys_with(&rt, "open-").len(), 2, "one Open per copy");
+}
+
+/// The fixture plus `renamed.ARW`, a differently named file of the duplicate's size, hashed
+/// with the given hashes for (Dance DSC06, Dump DSC06, renamed), then the Storage screen.
+fn hashed(h_dance: u8, h_dump: u8, h_renamed: u8) -> Runtime<State> {
+    let mut s = State::default();
+    fixture(&mut s);
+    let tree = s.drives[0].tree.as_mut().unwrap();
+    let gym = tree.buckets.iter_mut().find(|b| b.name == "Gym").unwrap();
+    let p = gym
+        .projects
+        .iter_mut()
+        .find(|p| p.name == "Gym Edit Footage")
+        .unwrap();
+    p.files.push(FileEntry {
+        rel_path: PathBuf::from(RENAMED),
+        size: DUP_SIZE,
+        modified: std::time::UNIX_EPOCH,
+        kind: FileKind::Raw,
+    });
+    assert!(open_storage(&mut s, SERIAL));
+    start_hashing(&mut s, SERIAL);
+    assert_eq!(s.storage[&SERIAL].candidates_pending, 3);
+    for (rel, h) in [
+        (DANCE_DSC06, h_dance),
+        (DUMP_DSC06, h_dump),
+        (RENAMED, h_renamed),
+    ] {
+        apply_hash(
+            &mut s,
+            HashMsg {
+                serial: SERIAL,
+                rel_path: PathBuf::from(rel),
+                result: Ok([h; 32]),
+            },
+        );
+    }
+    build(s)
+}
+
+#[test]
+fn a_file_in_a_same_name_pair_and_a_hash_match_is_listed_once() {
+    // Dance's DSC06 matches the renamed file, not the dump's DSC06: one checked pair, and the
+    // same-name pair is refuted and gone.
+    let rt = hashed(1, 2, 1);
+    let m = &rt.state.storage[&SERIAL];
+    assert_eq!(m.checked.len(), 1);
+    assert!(m.unchecked.is_empty());
+    assert!(text_present(&rt, "Duplicates: 1 group, 52 MB recoverable"));
+    assert!(text_present(&rt, "start, end and size match"));
+    assert!(!text_present(&rt, "same name and size, not checked"));
+    let mut open = keys_with(&rt, "open-");
+    open.sort();
+    assert_eq!(
+        open,
+        vec![format!("open-{DANCE_DSC06}"), format!("open-{RENAMED}")]
+    );
+    // Names differ, so each copy names its file.
+    assert!(text_present(&rt, "Gym / Gym Edit Footage / renamed.ARW"));
+    assert_unique_keys(&rt);
+}
+
+#[test]
+fn three_equal_hashes_make_one_checked_group_of_three() {
+    let rt = hashed(4, 4, 4);
+    let m = &rt.state.storage[&SERIAL];
+    assert_eq!(m.checked.len(), 1);
+    assert_eq!(m.checked[0].files.len(), 3);
+    assert!(m.unchecked.is_empty());
+    assert!(text_present(&rt, "Duplicates: 1 group, 105 MB recoverable"));
+    assert_eq!(keys_with(&rt, "open-").len(), 3);
+    assert_unique_keys(&rt);
+}
+
+#[test]
+fn a_refuted_same_name_pair_leaves_no_group_and_no_bytes() {
+    let rt = hashed(1, 2, 3);
+    let m = &rt.state.storage[&SERIAL];
+    assert!(m.checked.is_empty());
+    assert!(m.unchecked.is_empty());
+    assert!(text_present(&rt, "No duplicates found."));
+    assert!(keys_with(&rt, "open-").is_empty());
+}
+
+#[test]
+fn show_all_caps_at_200_groups() {
+    let mut s = State::default();
+    fixture(&mut s);
+    assert!(open_storage(&mut s, SERIAL));
+    let m = s.storage.get_mut(&SERIAL).unwrap();
+    m.unchecked.clear();
+    m.checked = (0..250u64)
+        .map(|i| DupGroup {
+            size: 1_000_000 + i,
+            files: (0..2)
+                .map(|c| FileEntry {
+                    rel_path: PathBuf::from(format!("Gym\\P{c}\\f{i}.ARW")),
+                    size: 1_000_000 + i,
+                    modified: std::time::UNIX_EPOCH,
+                    kind: FileKind::Raw,
+                })
+                .collect(),
+            verified: true,
+        })
+        .collect();
+    let mut expanded = State::default();
+    fixture(&mut expanded);
+    expanded.storage = s.storage.clone();
+    expanded.view = s.view.clone();
+    expanded.storage_expand_dupes = true;
+    let rt = build(s);
+    assert_eq!(keys_with(&rt, "dup-").len(), 12);
+    assert!(text_present(&rt, "Show all 250"));
+    let rt = build(expanded);
+    assert_eq!(keys_with(&rt, "dup-").len(), 200);
+    assert!(text_present(&rt, "Show fewer"));
+    assert!(text_present(&rt, "and 50 more"));
+    assert_unique_keys(&rt);
 }
 
 #[test]

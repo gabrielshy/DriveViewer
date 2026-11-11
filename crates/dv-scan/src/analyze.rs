@@ -229,28 +229,39 @@ pub fn name_size_groups(tree: &Tree) -> Vec<DupGroup> {
     groups
 }
 
-/// Tier 2 candidates: files of at least 1 MiB that share a size but not all a name. Same-name
-/// same-size pairs are tier 1 and are left out unless a differently named file joins them.
-pub fn size_only_candidates(tree: &Tree) -> Vec<Vec<FileEntry>> {
-    let mut map: HashMap<u64, Vec<&FileEntry>> = HashMap::new();
-    for f in all_files(tree).filter(|f| f.size >= SIZE_ONLY_FLOOR) {
-        map.entry(f.size).or_default().push(f);
+/// The files to hash, one candidate set per size, paths sorted. A set holds every tier-1 file of
+/// its size (same lowercase name and size as another file, at least 64 KiB) and, when the size
+/// is at least 1 MiB and two or more names share it, every file of that size. Sets of fewer
+/// than two files are dropped. Each file is in at most one set, and every tier-1 group lies
+/// inside one set, so hashing can confirm or refute every name-and-size match.
+pub fn hash_candidates(tree: &Tree) -> Vec<Vec<FileEntry>> {
+    let mut by_size: HashMap<u64, Vec<&FileEntry>> = HashMap::new();
+    for f in all_files(tree).filter(|f| f.size >= NAME_SIZE_FLOOR) {
+        by_size.entry(f.size).or_default().push(f);
     }
-    let mut groups: Vec<Vec<FileEntry>> = map
-        .into_values()
-        .filter(|v| {
-            v.iter()
-                .map(|f| file_name_lower(f))
-                .collect::<HashSet<_>>()
-                .len()
-                >= 2
-        })
-        .map(|v| {
-            let mut files: Vec<FileEntry> = v.into_iter().cloned().collect();
-            files.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
-            files
-        })
-        .collect();
+    let mut groups: Vec<Vec<FileEntry>> = Vec::new();
+    for (size, files) in by_size {
+        if files.len() < 2 {
+            continue;
+        }
+        let names: Vec<String> = files.iter().map(|f| file_name_lower(f)).collect();
+        let mut count: HashMap<&str, usize> = HashMap::new();
+        for n in &names {
+            *count.entry(n.as_str()).or_default() += 1;
+        }
+        let size_only = size >= SIZE_ONLY_FLOOR && count.len() >= 2;
+        let mut set: Vec<FileEntry> = files
+            .iter()
+            .zip(&names)
+            .filter(|(_, n)| size_only || count[n.as_str()] >= 2)
+            .map(|(f, _)| (*f).clone())
+            .collect();
+        if set.len() < 2 {
+            continue;
+        }
+        set.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
+        groups.push(set);
+    }
     groups.sort_by(|a, b| {
         b[0].size
             .cmp(&a[0].size)
@@ -541,7 +552,10 @@ mod tests {
         assert_eq!(g[1].files.len(), 3);
         assert_eq!(g[1].reclaimable(), 2 * big);
         assert!(g.iter().all(|x| !x.verified));
-        assert!(g[0].reclaimable() < g[1].reclaimable() || g[0].size > g[1].size);
+        assert!(
+            g[0].reclaimable() > g[1].reclaimable(),
+            "30 MB beats 2 x 10 MB"
+        );
     }
 
     #[test]
@@ -586,7 +600,7 @@ mod tests {
     }
 
     #[test]
-    fn size_only_candidates_exclude_same_name_and_small() {
+    fn hash_candidates_cover_every_tier_one_group_and_size_only_sets() {
         let t = tree(vec![bucket(
             "A",
             vec![
@@ -598,20 +612,47 @@ mod tests {
                         f("A\\p\\renamed.mp4", 5 * MB),
                         f("A\\p\\same.arw", 3 * MB),
                         f("A\\p\\small1.arw", 500 * KB),
+                        f("A\\p\\mid.jpg", 200 * KB),
+                        f("A\\p\\other.jpg", 200 * KB),
+                        f("A\\p\\tiny.txt", 1000),
                     ],
                 ),
                 proj(
                     "A",
                     "q",
-                    vec![f("A\\q\\same.arw", 3 * MB), f("A\\q\\small2.arw", 500 * KB)],
+                    vec![
+                        f("A\\q\\same.arw", 3 * MB),
+                        f("A\\q\\small2.arw", 500 * KB),
+                        f("A\\q\\mid.jpg", 200 * KB),
+                        f("A\\q\\tiny.txt", 1000),
+                    ],
                 ),
             ],
             vec![],
         )]);
-        let c = size_only_candidates(&t);
-        assert_eq!(c.len(), 1);
-        assert_eq!(c[0].len(), 2);
-        assert_eq!(c[0][0].size, 5 * MB);
+        let c = hash_candidates(&t);
+        let sets: Vec<Vec<String>> = c
+            .iter()
+            .map(|s| s.iter().map(|f| f.rel_path.display().to_string()).collect())
+            .collect();
+        assert_eq!(
+            sets,
+            vec![
+                // Size-only: two names share 5 MB.
+                vec!["A\\p\\a.mp4", "A\\p\\renamed.mp4"],
+                // Tier 1 with one name only: hashed too, so a false match can be refuted.
+                vec!["A\\p\\same.arw", "A\\q\\same.arw"],
+                // Under 1 MiB only the same-name files join; `other.jpg` stays out.
+                vec!["A\\p\\mid.jpg", "A\\q\\mid.jpg"],
+            ],
+            "small1/small2 differ in name under 1 MiB; tiny.txt is under 64 KiB"
+        );
+        // Each file is in one set at most.
+        let mut all: Vec<&PathBuf> = c.iter().flatten().map(|f| &f.rel_path).collect();
+        let n = all.len();
+        all.sort();
+        all.dedup();
+        assert_eq!(all.len(), n);
     }
 
     #[test]

@@ -57,6 +57,8 @@ struct Queues {
     picks_submitted: usize,
     picks_done: usize,
     picks_started: Option<Instant>,
+    /// Picks jobs submitted and not yet finished, per drive serial.
+    picks_open: HashMap<u32, usize>,
     paused: bool,
     stop: bool,
 }
@@ -111,6 +113,7 @@ impl Pipeline {
                 picks_submitted: 0,
                 picks_done: 0,
                 picks_started: None,
+                picks_open: HashMap::new(),
                 paused: false,
                 stop: false,
             }),
@@ -190,6 +193,9 @@ impl Pipeline {
             }
             Tier::Picks => {
                 q.picks_submitted += fresh.len();
+                for j in &fresh {
+                    *q.picks_open.entry(j.serial).or_default() += 1;
+                }
                 if q.picks_started.is_none() && !fresh.is_empty() {
                     q.picks_started = Some(Instant::now());
                 }
@@ -207,6 +213,14 @@ impl Pipeline {
         (q.demand.len(), q.picks.len(), q.rest.len())
     }
 
+    /// `(demand, picks)` for one drive: its Demand jobs not yet taken by a worker, and its
+    /// Picks jobs submitted and not yet finished (queued or running).
+    pub fn pending_for(&self, serial: u32) -> (usize, usize) {
+        let q = self.shared.queues.lock().unwrap();
+        let demand = q.demand.iter().filter(|j| j.serial == serial).count();
+        (demand, q.picks_open.get(&serial).copied().unwrap_or(0))
+    }
+
     /// Drops every queued job for `serial`. Running jobs finish; their results arrive and the
     /// state layer decides what to do with them.
     pub fn cancel(&self, serial: u32) {
@@ -216,6 +230,9 @@ impl Pipeline {
         q.picks.retain(|j| j.serial != serial);
         let removed_picks = before - q.picks.len();
         q.picks_submitted = q.picks_submitted.saturating_sub(removed_picks);
+        if let Some(open) = q.picks_open.get_mut(&serial) {
+            *open = open.saturating_sub(removed_picks);
+        }
         q.rest.retain(|j| j.serial != serial);
         q.queued.retain(|(s, _), _| *s != serial);
         if q.picks_submitted == q.picks_done {
@@ -321,9 +338,12 @@ fn take_from_queues(q: &mut Queues, takes_video: bool) -> Option<(Tier, PreviewJ
     None
 }
 
-fn finish_pick(shared: &Shared) {
+fn finish_pick(shared: &Shared, serial: u32) {
     let mut q = shared.queues.lock().unwrap();
     q.picks_done += 1;
+    if let Some(open) = q.picks_open.get_mut(&serial) {
+        *open = open.saturating_sub(1);
+    }
     if q.picks_done == q.picks_submitted
         && std::env::var_os("DV_TIMING").is_some()
         && let Some(t0) = q.picks_started
@@ -375,7 +395,7 @@ fn worker(
             }
         };
         if tier == Tier::Picks {
-            finish_pick(&shared);
+            finish_pick(&shared, job.serial);
         }
         if tx
             .send(PreviewMsg {
@@ -770,6 +790,7 @@ mod tests {
             picks_submitted: 0,
             picks_done: 0,
             picks_started: None,
+            picks_open: HashMap::new(),
             paused: false,
             stop: false,
         };
@@ -974,6 +995,40 @@ mod tests {
         pipe.cancel(1);
         assert_eq!(pipe.pending(), (0, 1, 0));
         pipe.resume_for_test();
+        pipe.shutdown();
+    }
+
+    #[test]
+    fn pending_for_counts_one_drives_picks_until_they_finish() {
+        let drive = tempfile::tempdir().unwrap();
+        let cache_dir = tempfile::tempdir().unwrap();
+        for i in 0..3 {
+            std::fs::write(drive.path().join(format!("f{i}.jpg")), jpg_bytes(200, 100)).unwrap();
+        }
+        let (tx, rx) = mpsc::channel();
+        let wake: Wake = Arc::new(|| {});
+        let pipe = Pipeline::start(cache_dir.path().to_path_buf(), 1, tx, wake);
+        pipe.pause_for_test();
+        let mut a = job(drive.path(), "f0.jpg", FileKind::Photo);
+        a.serial = 1;
+        let mut b = job(drive.path(), "f1.jpg", FileKind::Photo);
+        b.serial = 2;
+        let mut c = job(drive.path(), "f2.jpg", FileKind::Photo);
+        c.serial = 1;
+        pipe.submit(Tier::Picks, vec![a, b]);
+        pipe.submit(Tier::Demand, vec![c]);
+        assert_eq!(pipe.pending_for(1), (1, 1));
+        assert_eq!(pipe.pending_for(2), (0, 1));
+        assert_eq!(pipe.pending_for(3), (0, 0));
+        pipe.resume_for_test();
+        let msgs = collect(&rx, 3);
+        assert_eq!(msgs.len(), 3);
+        assert_eq!(
+            pipe.pending_for(1),
+            (0, 0),
+            "finished picks are no longer open"
+        );
+        assert_eq!(pipe.pending_for(2), (0, 0));
         pipe.shutdown();
     }
 }

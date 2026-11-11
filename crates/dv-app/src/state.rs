@@ -8,7 +8,7 @@ use dv_drives::{Drive, DriveEvent};
 use dv_dupes::{HashJob, HashMsg, Hasher};
 use dv_scan::{
     Bucket, Date, FileEntry, FileKind, PICKS, Progress, Project, ScanMsg, Stats, Tree,
-    contact_sheet_picks, scan_in_background, size_only_candidates,
+    contact_sheet_picks, hash_candidates, scan_in_background,
 };
 use rune::{Image, ImageCache, Tx, Waker};
 
@@ -16,10 +16,11 @@ use crate::cache_ops::{CacheCmd, CacheOps, StarsMsg};
 use crate::info::{self, InfoMsg};
 use crate::previews::{Pipeline, PreviewJob, PreviewMsg, Tier};
 use crate::project::{ProjectModel, View, carry_shown, group_files, shot_range, show_more};
-use crate::storage::{HashRun, HkKind, StorageModel, merge_verified};
+use crate::storage::{HashRun, HkKind, Recorded, StorageModel, settle};
 
-/// Hashing threads for tier-2 duplicate candidates; separate from the preview workers.
-pub const HASH_WORKERS: usize = 4;
+/// Hashing threads for duplicate candidates; separate from the preview workers. Two, so the
+/// hashing reads leave the drive mostly to the previews.
+pub const HASH_WORKERS: usize = 2;
 
 /// Demand-requested tiles kept in `thumbs` beyond the picks; older ones are evicted first.
 pub const DEMAND_CAP: usize = 600;
@@ -106,6 +107,15 @@ pub struct State {
     hrx: Option<Receiver<HashMsg>>,
     /// The hashing run per drive serial, from its latest `start_hashing`.
     hashing: HashMap<u32, HashRun>,
+    /// Drives whose scan finished and whose hashing waits for the preview Picks and Demand
+    /// queues to empty, with the scan generation it is for. `poll` starts each once.
+    hash_waiting: HashMap<u32, u32>,
+    /// Test-only: every hash job `start_hashing` submitted, hasher or not.
+    #[cfg(test)]
+    pub(crate) hash_submitted: Vec<HashJob>,
+    /// Test-only: stands in for the pipeline's `(demand, picks)` queue lengths.
+    #[cfg(test)]
+    pub(crate) test_previews_pending: Option<(usize, usize)>,
     /// Project info replies; `itx` is `None` in tests, so no info worker is spawned there.
     irx: Option<Receiver<InfoMsg>>,
     itx: Option<Sender<InfoMsg>>,
@@ -398,7 +408,7 @@ pub fn apply_gen(s: &mut State, serial: u32, generation: u32, msg: ScanMsg) -> b
         resolve_starred(s);
         plan_previews(s, serial);
         rebuild_storage(s, serial);
-        start_hashing(s, serial);
+        queue_hashing(s, serial);
         rebuild_project(s, serial);
         drop_failed_visible(s, serial);
         refresh_visible_tiles(s, serial);
@@ -1109,9 +1119,10 @@ fn rebuild_storage(s: &mut State, serial: u32) {
     s.storage.insert(serial, m);
 }
 
-/// Compares the dump day of `date` with its overlapping project (the first, biggest, overlap of
-/// that date) by name and size and stores the result on the drive's model. Pure, over the
-/// tree in memory. False when there is no such model, overlap or project.
+/// Compares the dump day of `date` (the first, biggest, overlap of that date) by name and size
+/// with the union of the files of every project dated that day, and stores the result on the
+/// drive's model. Pure, over the tree in memory. False when there is no such model, overlap or
+/// project.
 pub fn run_compare(s: &mut State, serial: u32, date: Date) -> bool {
     let Some(tree) = s
         .drives
@@ -1127,23 +1138,89 @@ pub fn run_compare(s: &mut State, serial: u32, date: Date) -> bool {
     let Some(ov) = m.overlaps.iter().find(|o| o.day.date == date) else {
         return false;
     };
-    let Some(project) = tree
+    let paths: Vec<&PathBuf> = m
+        .overlaps
+        .iter()
+        .filter(|o| o.day.date == date)
+        .map(|o| &o.project_path)
+        .collect();
+    let projects: Vec<&Project> = tree
         .buckets
         .iter()
         .flat_map(|b| &b.projects)
-        .find(|p| p.path == ov.project_path)
-    else {
+        .filter(|p| paths.contains(&&p.path))
+        .collect();
+    if projects.is_empty() {
         return false;
-    };
-    let result = dv_scan::compare(&ov.day.files, &project.files);
+    }
+    let files: Vec<FileEntry> = projects
+        .iter()
+        .flat_map(|p| p.files.iter().cloned())
+        .collect();
+    let result = dv_scan::compare(&ov.day.files, &files);
     if let Some(m) = s.storage.get_mut(&serial) {
         m.compare = Some((date, result));
     }
     true
 }
 
-/// After a scan's `Done` (and `plan_previews`): queues the drive's tier-2 candidates (same
-/// size, different names) for head-and-tail hashing against the drive's live root, and records
+/// After a scan's `Done`: hashing for this drive waits until the previews' Picks and Demand
+/// queues are empty (`poll` checks). A new scan replaces an earlier wait.
+fn queue_hashing(s: &mut State, serial: u32) {
+    if let Some(generation) = s
+        .drives
+        .iter()
+        .find(|d| d.drive.serial == serial)
+        .map(|d| d.scan_gen)
+    {
+        s.hash_waiting.insert(serial, generation);
+    }
+}
+
+/// `(demand, picks)` preview work outstanding for one drive: its Demand jobs not yet taken by a
+/// worker, and its Picks jobs not yet finished (queued or running), so hashing never overlaps
+/// that drive's picks tier.
+fn previews_pending(s: &State, serial: u32) -> (usize, usize) {
+    #[cfg(test)]
+    if let Some(p) = s.test_previews_pending {
+        return p;
+    }
+    s.pipeline
+        .as_ref()
+        .map_or((0, 0), |p| p.pending_for(serial))
+}
+
+/// Called by `poll` after draining: for each waiting drive whose preview Picks and Demand work
+/// is done, starts its hashing, at most once per scan generation. True when a Storage screen
+/// showing one of those drives changed.
+fn start_waiting_hashing(s: &mut State) -> bool {
+    if s.hash_waiting.is_empty() {
+        return false;
+    }
+    let ready: Vec<(u32, u32)> = s
+        .hash_waiting
+        .iter()
+        .map(|(&serial, &generation)| (serial, generation))
+        .filter(|&(serial, _)| previews_pending(s, serial) == (0, 0))
+        .collect();
+    let mut changed = false;
+    for (serial, generation) in ready {
+        s.hash_waiting.remove(&serial);
+        let current = s
+            .drives
+            .iter()
+            .any(|d| d.drive.serial == serial && d.scan_gen == generation);
+        if !current {
+            continue;
+        }
+        start_hashing(s, serial);
+        changed |= s.view == View::Storage { serial };
+    }
+    changed
+}
+
+/// Queues the drive's candidate files (every same-name same-size group, and same-size files
+/// under different names) for head-and-tail hashing against the drive's live root, and records
 /// how many files are pending on its Storage model. Skipped unless the scan is `Done`.
 pub fn start_hashing(s: &mut State, serial: u32) {
     let Some(d) = s.drives.iter().find(|d| d.drive.serial == serial) else {
@@ -1157,7 +1234,7 @@ pub fn start_hashing(s: &mut State, serial: u32) {
     };
     let root = d.drive.root();
     let letter = d.drive.letter;
-    let sets = size_only_candidates(tree);
+    let sets = hash_candidates(tree);
     let jobs: Vec<HashJob> = sets
         .iter()
         .flatten()
@@ -1172,6 +1249,8 @@ pub fn start_hashing(s: &mut State, serial: u32) {
         eprintln!("dv: hashing {n} candidates for {letter}:");
     }
     begin_hashing(s, serial, sets);
+    #[cfg(test)]
+    s.hash_submitted.extend(jobs.iter().cloned());
     if let Some(h) = s.hasher.as_ref() {
         // Jobs still queued from an earlier scan of this drive are superseded.
         h.cancel(serial);
@@ -1198,12 +1277,14 @@ fn stop_hashing(s: &mut State, serial: u32) {
         h.cancel(serial);
     }
     s.hashing.remove(&serial);
+    s.hash_waiting.remove(&serial);
     if let Some(m) = s.storage.get_mut(&serial) {
         m.candidates_pending = 0;
     }
 }
 
-/// `DV_TIMING` only: the run's time to completion, its verified groups and their bytes.
+/// `DV_TIMING` only: the run's time to completion, its checked ("verified") groups and their
+/// bytes, and the same-name same-size groups left unchecked.
 fn log_hashing_complete(s: &State, serial: u32) {
     if std::env::var_os("DV_TIMING").is_none() {
         return;
@@ -1211,47 +1292,67 @@ fn log_hashing_complete(s: &State, serial: u32) {
     let (Some(run), Some(m)) = (s.hashing.get(&serial), s.storage.get(&serial)) else {
         return;
     };
-    let verified = m.groups.iter().filter(|g| g.verified);
-    let groups = verified.clone().count();
-    let bytes: u64 = verified.map(|g| g.reclaimable()).sum();
     let letter = s
         .drives
         .iter()
         .find(|d| d.drive.serial == serial)
         .map_or('?', |d| d.drive.letter);
     eprintln!(
-        "dv: hashing complete in {} ms: {groups} verified groups, {bytes} recoverable on {letter}:",
-        run.started.elapsed().as_millis()
+        "dv: hashing complete in {} ms: {} verified groups, {} recoverable, {} unchecked on {letter}:",
+        run.started.elapsed().as_millis(),
+        m.checked.len(),
+        m.recoverable(),
+        m.unchecked.len(),
     );
 }
 
-/// One hash result. Stored per `(serial, rel_path)` in the drive's run; when it completes its
-/// candidate set, the set's equal hashes become verified groups merged into the model's groups.
-/// Ignored (false) unless the drive's scan is `Done` with a model and a run that holds the file
-/// unresolved; true otherwise (the pending count dropped).
+/// One hash result; see `apply_hashes`.
 pub fn apply_hash(s: &mut State, m: HashMsg) -> bool {
-    let done = s
-        .drives
-        .iter()
-        .any(|d| d.drive.serial == m.serial && d.status == ScanStatus::Done);
-    if !done || !s.storage.contains_key(&m.serial) {
-        return false;
+    apply_hashes(s, vec![m])
+}
+
+/// Hash results, stored per `(serial, rel_path)` in each drive's run. The candidate sets they
+/// complete are settled into the drive's model once per call (checked groups added, refuted
+/// same-name groups removed, both lists sorted once). A result is ignored unless the drive's
+/// scan is `Done` with a model and a run that holds the file unresolved. True only when a
+/// recorded result belongs to the drive the Storage screen is showing (its pending count or
+/// groups changed); other screens do not redraw for hashing.
+pub fn apply_hashes(s: &mut State, msgs: Vec<HashMsg>) -> bool {
+    let mut completed: HashMap<u32, Vec<usize>> = HashMap::new();
+    let mut changed = false;
+    for m in msgs {
+        let done = s
+            .drives
+            .iter()
+            .any(|d| d.drive.serial == m.serial && d.status == ScanStatus::Done);
+        if !done {
+            continue;
+        }
+        let (Some(run), Some(model)) = (s.hashing.get_mut(&m.serial), s.storage.get_mut(&m.serial))
+        else {
+            continue;
+        };
+        match run.record(m.rel_path, m.result.ok()) {
+            Recorded::Ignored => continue,
+            Recorded::Stored => {}
+            Recorded::Completed(i) => completed.entry(m.serial).or_default().push(i),
+        }
+        model.candidates_pending = model.candidates_pending.saturating_sub(1);
+        changed |= s.view == View::Storage { serial: m.serial };
+        if model.candidates_pending == 0 {
+            // Settle before logging so the line counts the final groups.
+            if let Some(sets) = completed.remove(&m.serial) {
+                settle(model, run, &sets);
+            }
+            log_hashing_complete(s, m.serial);
+        }
     }
-    let Some(run) = s.hashing.get_mut(&m.serial) else {
-        return false;
-    };
-    let Some(verified) = run.record(m.rel_path, m.result.ok()) else {
-        return false;
-    };
-    let Some(model) = s.storage.get_mut(&m.serial) else {
-        return false;
-    };
-    model.candidates_pending = model.candidates_pending.saturating_sub(1);
-    merge_verified(&mut model.groups, verified);
-    if model.candidates_pending == 0 {
-        log_hashing_complete(s, m.serial);
+    for (serial, sets) in completed {
+        if let (Some(run), Some(model)) = (s.hashing.get(&serial), s.storage.get_mut(&serial)) {
+            settle(model, run, &sets);
+        }
     }
-    true
+    changed
 }
 
 /// The files the open project's groups show (`files[..shown]` of each group).
@@ -1374,9 +1475,11 @@ fn evict_demand(s: &mut State) {
     }
 }
 
-/// Before every frame. Drains every waiting message; true when any arrived.
+/// Before every frame. Drains every waiting message, then starts any hashing that was waiting
+/// for the previews; true when visible state changed.
 pub fn poll(s: &mut State, _now: f64, _tx: &mut Tx) -> bool {
-    drain(s)
+    let changed = drain(s);
+    start_waiting_hashing(s) | changed
 }
 
 fn drain(s: &mut State) -> bool {
@@ -1401,8 +1504,8 @@ fn drain(s: &mut State) -> bool {
     }
     if let Some(hrx) = s.hrx.as_ref() {
         let pending: Vec<HashMsg> = hrx.try_iter().collect();
-        for m in pending {
-            changed |= apply_hash(s, m);
+        if !pending.is_empty() {
+            changed |= apply_hashes(s, pending);
         }
     }
     if let Some(irx) = s.irx.as_ref() {
@@ -3201,10 +3304,12 @@ mod tests {
         assert_eq!(m.overlaps.len(), 1);
         assert_eq!(m.overlaps[0].day.date, oct24());
         assert_eq!(m.overlaps[0].project_name, "2026.10.24 Dance Night");
-        assert_eq!(m.groups.len(), 1);
-        assert!(!m.groups[0].verified);
-        assert_eq!(m.groups[0].size, FIXTURE_DUP_SIZE);
-        assert_eq!(m.groups[0].files.len(), 2);
+        assert!(m.checked.is_empty(), "nothing is checked before hashing");
+        assert_eq!(m.unchecked.len(), 1);
+        assert!(!m.unchecked[0].verified);
+        assert_eq!(m.unchecked[0].size, FIXTURE_DUP_SIZE);
+        assert_eq!(m.unchecked[0].files.len(), 2);
+        assert_eq!(m.recoverable(), 0);
         assert_eq!(m.candidates_pending, 0);
         assert_eq!(m.housekeeping.loose_files.len(), 1);
         assert_eq!(m.largest.len(), 8);
@@ -3249,7 +3354,34 @@ mod tests {
     }
 
     #[test]
-    fn apply_hash_groups_equal_hashes_into_a_verified_group() {
+    fn run_compare_uses_every_project_of_the_date() {
+        let mut s = State::default();
+        fixture(&mut s);
+        // A second project dated Oct 24 holding the dump's DSC07.ARW.
+        let tree = s.drives[0].tree.as_mut().unwrap();
+        let gym = tree.buckets.iter_mut().find(|b| b.name == "Gym").unwrap();
+        gym.projects.push(Project {
+            name: "2026.10.24 Second Shooter".into(),
+            path: PathBuf::from("F:\\Gym\\2026.10.24 Second Shooter"),
+            date: Some(oct24()),
+            stats: st(1, 48_234_496, 0, 1, 0),
+            files: vec![raw("Gym\\2026.10.24 Second Shooter\\DSC07.ARW", 48_234_496)],
+        });
+        open_storage(&mut s, FX);
+        assert_eq!(s.storage[&FX].overlaps.len(), 2);
+        assert!(run_compare(&mut s, FX, oct24()));
+        let (_, c) = s.storage[&FX].compare.clone().unwrap();
+        assert_eq!(
+            c.matched.len(),
+            2,
+            "DSC06 in Dance Night, DSC07 in the second"
+        );
+        assert_eq!(c.dump_only.len(), 1);
+        assert_eq!(c.project_only.len(), 5);
+    }
+
+    #[test]
+    fn apply_hash_groups_equal_hashes_into_a_checked_group() {
         let mut s = State::default();
         fixture(&mut s);
         open_storage(&mut s, FX);
@@ -3274,11 +3406,11 @@ mod tests {
         );
         assert!(apply_hash(&mut s, hash_msg(FX, "A\\x.ARW", 1)));
         assert!(apply_hash(&mut s, hash_msg(FX, "B\\y.ARW", 2)));
-        assert_eq!(
-            s.storage[&FX].groups.len(),
-            1,
-            "set incomplete: tier 1 only"
+        assert!(
+            s.storage[&FX].checked.is_empty(),
+            "set incomplete: nothing checked"
         );
+        assert_eq!(s.storage[&FX].unchecked.len(), 1, "the fixture's pair");
         assert!(apply_hash(&mut s, hash_msg(FX, "C\\z.ARW", 1)));
         assert!(
             !apply_hash(&mut s, hash_msg(FX, "C\\z.ARW", 1)),
@@ -3286,15 +3418,20 @@ mod tests {
         );
         let m = &s.storage[&FX];
         assert_eq!(m.candidates_pending, 2);
-        assert_eq!(m.groups.len(), 2);
-        assert!(m.groups[0].verified, "bigger reclaimable sorts first");
-        let names: Vec<&Path> = m.groups[0]
+        assert_eq!(m.checked.len(), 1);
+        assert!(m.checked[0].verified);
+        let names: Vec<&Path> = m.checked[0]
             .files
             .iter()
             .map(|f| f.rel_path.as_path())
             .collect();
         assert_eq!(names, vec![Path::new("A\\x.ARW"), Path::new("C\\z.ARW")]);
-        assert!(!m.groups[1].verified);
+        assert_eq!(m.recoverable(), big, "checked groups only");
+        assert_eq!(
+            m.unchecked.len(),
+            1,
+            "the fixture's pair was not in these sets"
+        );
 
         // A lone hash and a failure make no group.
         assert!(apply_hash(&mut s, hash_msg(FX, "A\\lone.ARW", 3)));
@@ -3306,8 +3443,74 @@ mod tests {
                 result: Err("changed".into()),
             }
         ));
-        assert_eq!(s.storage[&FX].groups.len(), 2);
+        assert_eq!(s.storage[&FX].checked.len(), 1);
         assert_eq!(s.storage[&FX].candidates_pending, 0);
+    }
+
+    #[test]
+    fn apply_hash_is_false_when_the_storage_view_is_not_open() {
+        let mut s = State::default();
+        fixture(&mut s);
+        open_storage(&mut s, FX);
+        go_library(&mut s);
+        begin_hashing(
+            &mut s,
+            FX,
+            vec![vec![raw("A\\x.ARW", MIB), raw("B\\y.ARW", MIB)]],
+        );
+        assert!(!apply_hash(&mut s, hash_msg(FX, "A\\x.ARW", 1)));
+        assert!(!apply_hash(&mut s, hash_msg(FX, "B\\y.ARW", 1)));
+        assert_eq!(s.storage[&FX].checked.len(), 1, "the model still updates");
+        assert_eq!(s.storage[&FX].candidates_pending, 0);
+
+        // On the Storage screen the same kind of result redraws.
+        open_storage(&mut s, FX);
+        begin_hashing(
+            &mut s,
+            FX,
+            vec![vec![raw("A\\x.ARW", MIB), raw("B\\y.ARW", MIB)]],
+        );
+        assert!(apply_hash(&mut s, hash_msg(FX, "A\\x.ARW", 1)));
+    }
+
+    #[test]
+    fn hashing_waits_for_the_picks_and_starts_once() {
+        let mut s = State::default();
+        fixture(&mut s);
+        s.test_previews_pending = Some((0, 12));
+        assert!(apply(
+            &mut s,
+            FX,
+            ScanMsg::Done(candidate_tree(&["a.ARW", "b.ARW"]))
+        ));
+        assert!(s.hash_submitted.is_empty(), "picks pending: no hashing yet");
+        assert!(!s.hashing.contains_key(&FX));
+        assert!(!start_waiting_hashing(&mut s));
+        assert!(s.hash_submitted.is_empty());
+
+        // Demand work blocks it too.
+        s.test_previews_pending = Some((3, 0));
+        start_waiting_hashing(&mut s);
+        assert!(s.hash_submitted.is_empty());
+
+        s.test_previews_pending = Some((0, 0));
+        start_waiting_hashing(&mut s);
+        assert_eq!(s.hash_submitted.len(), 2, "both candidates, once");
+        assert_eq!(s.storage[&FX].candidates_pending, 2);
+        start_waiting_hashing(&mut s);
+        assert_eq!(s.hash_submitted.len(), 2, "not submitted again");
+
+        // A removed drive's wait is dropped.
+        s.test_previews_pending = Some((0, 5));
+        assert!(apply(
+            &mut s,
+            FX,
+            ScanMsg::Done(candidate_tree(&["a.ARW", "b.ARW"]))
+        ));
+        assert!(apply_drive(&mut s, DriveEvent::Removed(FX)));
+        s.test_previews_pending = Some((0, 0));
+        start_waiting_hashing(&mut s);
+        assert_eq!(s.hash_submitted.len(), 2);
     }
 
     #[test]
@@ -3343,10 +3546,11 @@ mod tests {
             serial,
             ScanMsg::Done(candidate_tree(&["a.ARW", "b.ARW"]))
         ));
+        start_waiting_hashing(&mut s);
         let m = &s.storage[&serial];
         assert_eq!(m.candidates_pending, 2);
         assert!(m.overlaps.is_empty(), "rebuilt from the new tree");
-        assert!(apply_hash(&mut s, hash_msg(serial, "Gym\\Meet\\a.ARW", 1)));
+        apply_hash(&mut s, hash_msg(serial, "Gym\\Meet\\a.ARW", 1));
         assert_eq!(s.storage[&serial].candidates_pending, 1);
 
         // A rescan without `a.ARW`: its stale hash is gone with the old run.
@@ -3355,15 +3559,17 @@ mod tests {
             serial,
             ScanMsg::Done(candidate_tree(&["b.ARW", "c.ARW"]))
         ));
+        start_waiting_hashing(&mut s);
         assert_eq!(s.storage[&serial].candidates_pending, 2);
+        // The Library is showing, so results do not redraw; they still land.
         assert!(!apply_hash(&mut s, hash_msg(serial, "Gym\\Meet\\a.ARW", 1)));
         assert!(s.hashing[&serial].results.is_empty());
-        assert!(apply_hash(&mut s, hash_msg(serial, "Gym\\Meet\\b.ARW", 4)));
-        assert!(apply_hash(&mut s, hash_msg(serial, "Gym\\Meet\\c.ARW", 4)));
+        apply_hash(&mut s, hash_msg(serial, "Gym\\Meet\\b.ARW", 4));
+        apply_hash(&mut s, hash_msg(serial, "Gym\\Meet\\c.ARW", 4));
         let m = &s.storage[&serial];
         assert_eq!(m.candidates_pending, 0);
-        assert_eq!(m.groups.len(), 1);
-        assert!(m.groups[0].verified);
+        assert_eq!(m.checked.len(), 1);
+        assert!(m.checked[0].verified);
     }
 
     #[test]

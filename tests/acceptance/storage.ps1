@@ -1,6 +1,9 @@
 # Milestone 4 acceptance: the Storage screen. Opens Storage by tapping nav-storage, checks the
-# treemap, the dump-day overlap rows, the Reclaim card, runs Compare, and reads the tier-2
-# hashing time from the DV_TIMING line "dv: hashing complete in N ms: G verified groups, ...".
+# treemap, the dump-day overlap rows, the Reclaim card, runs Compare, and reads the hashing time
+# from the DV_TIMING line "dv: hashing complete in N ms: G verified groups, B recoverable, U
+# unchecked on X:" (verified = checked by start, end and size; only those count as recoverable).
+# Also checks that hashing started only after the picks tier completed ("dv: picks tier complete"
+# precedes "dv: hashing N candidates").
 #
 # Every app run uses a fresh temp cache (DV_CACHE_DIR), deleted at the end.
 #
@@ -13,7 +16,8 @@
 #   Dump\2026\2026-10-24\a1.jpg, a2.jpg (byte copies), renamed.jpg (a3 under another name)
 #   Gym\2026.01.01 Test\b.jpg, Others\Empty\, Client Work\stray.txt
 # Assertions: overlap row for 2026-10-24, >= 2 treemap cells, "recoverable" text, Reclaim lists
-# a1.jpg, Compare text "2 files match by name and size", >= 1 verified group from hashing.
+# a1.jpg, Compare text "2 files have the same name and size in the project", hashing checks 3
+# groups (a1 and a2 by name, a3/renamed by content) and leaves 0 unchecked.
 
 param(
     [string]$Root = 'F:\',
@@ -118,7 +122,6 @@ function Run-Acceptance {
         Check ($cells.Count -ge 2) "tm-* cell count >= 2 ($($cells.Count))"
         $rec = Text-Like $els '*recoverable*'
         Check ($rec.Count -ge 1) 'text containing "recoverable" is present'
-        $reclaim = $els | Where-Object { $_.key -eq 'storage-reclaim' } | Select-Object -First 1
         Check ([bool]($els | Where-Object { $_.text -eq 'a1.jpg' -and $_.path -match '/storage-reclaim/' })) 'the Reclaim card lists a1.jpg'
     } else {
         Check ($overlaps.Count -ge 8) "at least 8 overlap-* rows ($($overlaps.Count))"
@@ -129,14 +132,28 @@ function Run-Acceptance {
     }
 
     # Hashing time.
-    $pat = "^dv: hashing complete in (\d+) ms: (\d+) verified groups, (\d+) recoverable on ${letter}:"
-    $hl = $r2.Log | Where-Object { $_ -match $pat } | Select-Object -Last 1
-    if (-not $hl) { $hl = $r1.Log | Where-Object { $_ -match $pat } | Select-Object -Last 1 }
-    if ($hl -and $hl -match 'complete in (\d+) ms: (\d+) verified groups, (\d+) recoverable') {
-        $ms = [int]$Matches[1]; $groups = [int]$Matches[2]; $bytes = [int64]$Matches[3]
+    $pat = "^dv: hashing complete in (\d+) ms: (\d+) verified groups, (\d+) recoverable, (\d+) unchecked on ${letter}:"
+    $log = $r2.Log
+    $hl = $log | Where-Object { $_ -match $pat } | Select-Object -Last 1
+    if (-not $hl) { $log = $r1.Log; $hl = $log | Where-Object { $_ -match $pat } | Select-Object -Last 1 }
+    if ($hl -and $hl -match $pat) {
+        $ms = [int]$Matches[1]; $groups = [int]$Matches[2]; $bytes = [int64]$Matches[3]; $unchecked = [int]$Matches[4]
         Write-Host "  $hl"
-        $summary.Add("hashing: $ms ms, $groups verified groups, $bytes bytes recoverable")
-        if ($StandIn) { Check ($groups -ge 1) "hashing verified at least 1 group ($groups)" }
+        $summary.Add("hashing: $ms ms, $groups checked groups, $bytes bytes recoverable, $unchecked unchecked")
+        if ($StandIn) {
+            Check ($groups -eq 3) "hashing checked 3 groups ($groups)"
+            Check ($unchecked -eq 0) "no group left unchecked ($unchecked)"
+        }
+        # Hashing starts only once the picks tier is done.
+        $lines = @($log)
+        $pickIdx = -1; $hashIdx = -1
+        for ($i = 0; $i -lt $lines.Count; $i++) {
+            if ($pickIdx -lt 0 -and $lines[$i] -match '^dv: picks tier complete: (\d+) files in (\d+) ms') {
+                $pickIdx = $i; $summary.Add("picks tier: $($Matches[1]) files in $($Matches[2]) ms")
+            }
+            if ($hashIdx -lt 0 -and $lines[$i] -match "^dv: hashing \d+ candidates for ${letter}:") { $hashIdx = $i }
+        }
+        Check ($pickIdx -ge 0 -and $hashIdx -gt $pickIdx) "hashing started after the picks tier completed (lines $pickIdx, $hashIdx)"
     } else {
         Check $false 'a "dv: hashing complete" line was logged'
     }
@@ -146,20 +163,21 @@ function Run-Acceptance {
     if (-not $cmp) { Abort 'no Compare button (overlap-*-compare) in the Storage tree' }
     Write-Host "  compare key: $($cmp.key)"
     $r3 = Run-Headless 'compare' 120 ($nav + @(@{ t = ($OpenAt + 2); type = 'tap'; key = $cmp.key }))
-    $m = Text-Like $r3.Elements '*match by name and size*'
+    $cmpLike = '*the same name and size in the project*'
+    $m = Text-Like $r3.Elements $cmpLike
     if ($m.Count -eq 0 -and $r3.Elements.Count -gt 0) {
         # Fall back to a tap at the rect centre.
         $rc = $cmp.rect
         $r3 = Run-Headless 'compare-xy' 120 ($nav + @(
             @{ t = ($OpenAt + 2); type = 'tap'; x = $rc[0] + $rc[2] / 2; y = $rc[1] + $rc[3] / 2 }))
-        $m = Text-Like $r3.Elements '*match by name and size*'
+        $m = Text-Like $r3.Elements $cmpLike
     }
     Write-Host 'Compare:'
-    Check ($m.Count -ge 1) 'compare text "match by name and size" is present'
+    Check ($m.Count -ge 1) 'compare text "the same name and size in the project" is present'
     if ($m.Count -ge 1) {
         Write-Host "  $($m[0].text)"
         $summary.Add($m[0].text)
-        if ($StandIn) { Check ($m[0].text -match '^2 files match by name and size') 'compare reports 2 matching files' }
+        if ($StandIn) { Check ($m[0].text -match '^2 files have the same name and size in the project \(') 'compare reports 2 matching files' }
         else { Check ($m[0].text -match '\d') 'compare text carries numbers' }
     }
 }
@@ -189,10 +207,13 @@ try {
         $dump = Join-Path $tmp 'Dump\2026\2026-10-24'
         $gym = Join-Path $tmp 'Gym\2026.01.01 Test'
         New-Item -ItemType Directory -Force $proj, $dump, $gym, (Join-Path $tmp 'Others\Empty') | Out-Null
-        # Different seeds so the three large files differ in content.
+        # A different chroma per file so the three large files differ in content (`random(N)`
+        # picks a state register, not a seed, so noise alone came out byte-identical).
         foreach ($i in 1..3) {
-            ffmpeg -loglevel error -y -f lavfi -i "nullsrc=s=2400x1600,geq=random($i)*255:128:128" -frames:v 1 -q:v 1 (Join-Path $proj "a$i.jpg")
+            ffmpeg -loglevel error -y -f lavfi -i "nullsrc=s=2400x1600,geq=random(1)*255:$(80 + 30 * $i):128" -frames:v 1 -q:v 1 (Join-Path $proj "a$i.jpg")
         }
+        $sizes = @(1..3 | ForEach-Object { (Get-Item (Join-Path $proj "a$_.jpg")).Length })
+        if (@($sizes | Select-Object -Unique).Count -ne 3) { Abort "a1..a3 share a size ($($sizes -join ', '))" }
         $colors = 'red', 'green', 'blue'
         foreach ($i in 4..6) {
             ffmpeg -loglevel error -y -f lavfi -i "color=c=$($colors[$i - 4]):s=320x240" -frames:v 1 (Join-Path $proj "a$i.jpg")

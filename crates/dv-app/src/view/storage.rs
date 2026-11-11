@@ -25,6 +25,8 @@ pub const SIDE_WIDTH: f32 = 320.0;
 pub const LABEL_SHARE: f32 = 0.015;
 /// Duplicate groups listed before "Show all".
 pub const RECLAIM_SHOWN: usize = 12;
+/// Duplicate groups listed after "Show all"; the rest is one "and N more" line.
+pub const RECLAIM_MAX: usize = 200;
 /// Entries listed when a Housekeeping row is expanded.
 pub const HK_SHOWN: usize = 20;
 
@@ -48,8 +50,9 @@ fn cell_key(serial: u32, cell: &TreemapCell) -> String {
     format!("tm-{serial:08X}-{id}")
 }
 
-/// "Client Work / Dance Night" for a file inside a project; the bucket alone for a bucket's
-/// loose file; "Drive root" for a file at the root.
+/// The folder holding a file: "Client Work / Dance Night / RAW" (bucket, project by its display
+/// name, then any subfolders); the bucket alone for a bucket's loose file; "Drive root" for a
+/// file at the root.
 fn place(rel: &Path) -> String {
     let comps: Vec<String> = rel
         .components()
@@ -61,7 +64,11 @@ fn place(rel: &Path) -> String {
     match comps.len() {
         0 | 1 => "Drive root".to_string(),
         2 => comps[0].clone(),
-        _ => format!("{} / {}", comps[0], display_name_str(&comps[1])),
+        n => {
+            let mut parts = vec![comps[0].clone(), display_name_str(&comps[1])];
+            parts.extend(comps[2..n - 1].iter().cloned());
+            parts.join(" / ")
+        }
     }
 }
 
@@ -454,33 +461,42 @@ fn overlap_card(m: &StorageModel, root: &Path, online: bool) -> El {
     let p = palette();
     let serial = m.serial;
     let mut c = card("storage-overlap", "Dump days that match a project").child(note(
-        "Card dumps from a day that also has a project folder. Compare shows which files are already copied.",
+        "Card dumps from a day that also has a project folder. Compare shows which files have a same-name, same-size copy there.",
     ));
     if m.overlaps.is_empty() {
         return c.child(note("No dump day matches a project."));
     }
+    // One row per date: the first (biggest) overlap's dump day, naming every project of that
+    // date, which Compare checks together.
     let mut seen: Vec<Date> = Vec::new();
-    for (i, o) in m.overlaps.iter().enumerate() {
+    for o in &m.overlaps {
         let date = o.day.date;
-        let first = !seen.contains(&date);
+        if seen.contains(&date) {
+            continue;
+        }
         seen.push(date);
+        let names: Vec<String> = m
+            .overlaps
+            .iter()
+            .filter(|x| x.day.date == date)
+            .map(|x| display_name_str(&x.project_name))
+            .collect();
+        let several = names.len() > 1;
         let d = iso(date);
-        // `run_compare` uses the first overlap of a date, so only that row gets the button.
-        let key = if first {
-            format!("overlap-{serial:08X}-{d}")
-        } else {
-            format!("overlap-{serial:08X}-{d}-{i}")
-        };
-        let mut line2 = row().w_full().gap(12.0).center_y().child(
-            text(display_name_str(&o.project_name))
-                .font(theme::UI)
-                .color(p.text2)
-                .truncate()
-                .grow(1.0)
-                .min_w(0.0),
-        );
-        if first {
-            line2 = line2.child(
+        let key = format!("overlap-{serial:08X}-{d}");
+        let line2 = row()
+            .w_full()
+            .gap(12.0)
+            .center_y()
+            .child(
+                text(names.join(", "))
+                    .font(theme::UI)
+                    .color(p.text2)
+                    .truncate()
+                    .grow(1.0)
+                    .min_w(0.0),
+            )
+            .child(
                 text("Compare")
                     .key(format!("{key}-compare"))
                     .role("button")
@@ -493,7 +509,6 @@ fn overlap_card(m: &StorageModel, root: &Path, online: bool) -> El {
                         }
                     }),
             );
-        }
         let mut item = col()
             .key(key)
             .w_full()
@@ -510,17 +525,17 @@ fn overlap_card(m: &StorageModel, root: &Path, online: bool) -> El {
                     ),
             )
             .child(line2);
-        if first
-            && let Some((cd, cmp)) = &m.compare
+        if let Some((cd, cmp)) = &m.compare
             && *cd == date
         {
             let n = cmp.matched.len();
+            let project = if several { "projects" } else { "project" };
             let summary = format!(
-                "{} by name and size ({}), {} only in the dump, {} only in the project",
+                "{} the same name and size in the {project} ({}), {} only in the dump, {} only in the {project}",
                 if n == 1 {
-                    "1 file matches".to_string()
+                    "1 file has".to_string()
                 } else {
-                    format!("{} files match", format::count(n as u64))
+                    format!("{} files have", format::count(n as u64))
                 },
                 format::bytes(cmp.matched_bytes),
                 format::count(cmp.dump_only.len() as u64),
@@ -573,33 +588,52 @@ fn overlap_card(m: &StorageModel, root: &Path, online: bool) -> El {
 fn reclaim_card(s: &State, m: &StorageModel, root: &Path, online: bool) -> El {
     let p = palette();
     let mut c = card("storage-reclaim", "Reclaim");
-    let total: u64 = m.groups.iter().map(|g| g.reclaimable()).sum();
-    if m.groups.is_empty() {
-        c = c.child(note("No duplicates found."));
+    let (nc, nu) = (m.checked.len(), m.unchecked.len());
+    let headline = if nc > 0 {
+        format!(
+            "Duplicates: {}, {} recoverable",
+            plural(nc, "group", "groups"),
+            format::bytes(m.recoverable())
+        )
+    } else if nu == 0 && m.candidates_pending == 0 {
+        "No duplicates found.".to_string()
     } else {
-        c = c.child(
-            text(format!(
-                "Duplicates: {}, {} recoverable",
-                plural(m.groups.len(), "group", "groups"),
-                format::bytes(total)
-            ))
+        "No checked duplicates yet.".to_string()
+    };
+    c = c.child(
+        text(headline)
             .key("reclaim-summary")
             .font(theme::UI)
             .color(p.text2)
             .wrap()
             .w_full(),
+    );
+    if nu > 0 {
+        let line = if nc > 0 {
+            format!(
+                "{} more with the same name and size, not yet checked",
+                format::count(nu as u64)
+            )
+        } else {
+            format!(
+                "{} with the same name and size, not yet checked",
+                plural(nu, "group", "groups")
+            )
+        };
+        c = c.child(
+            text(line)
+                .key("reclaim-unchecked")
+                .font(theme::UI)
+                .color(p.muted)
+                .wrap()
+                .w_full(),
         );
     }
     if m.candidates_pending > 0 {
         c = c.child(
             text(format!(
-                "Verifying {} more {} by content",
-                format::count(m.candidates_pending as u64),
-                if m.candidates_pending == 1 {
-                    "candidate"
-                } else {
-                    "candidates"
-                }
+                "Checking {} by start, end and size",
+                plural(m.candidates_pending, "file", "files")
             ))
             .key("reclaim-pending")
             .font(theme::UI)
@@ -608,17 +642,23 @@ fn reclaim_card(s: &State, m: &StorageModel, root: &Path, online: bool) -> El {
             .w_full(),
         );
     }
+    let total = nc + nu;
     let shown = if s.storage_expand_dupes {
-        m.groups.len()
+        total.min(RECLAIM_MAX)
     } else {
-        m.groups.len().min(RECLAIM_SHOWN)
+        total.min(RECLAIM_SHOWN)
     };
-    for (i, g) in m.groups[..shown].iter().enumerate() {
+    for g in m.all_groups().take(shown) {
         let Some(first) = g.files.first() else {
             continue;
         };
+        // A group's names differ when hashing matched renamed copies: then every row names its file.
+        let names_differ = g
+            .files
+            .iter()
+            .any(|f| f.rel_path.file_name() != first.rel_path.file_name());
         let mut group = col()
-            .key(format!("dup-{i}"))
+            .key(format!("dup-{}", path_id(&first.rel_path)))
             .w_full()
             .gap(6.0)
             .pt(10.0)
@@ -638,9 +678,9 @@ fn reclaim_card(s: &State, m: &StorageModel, root: &Path, online: bool) -> El {
                     )
                     .child(
                         text(if g.verified {
-                            "verified by content"
+                            "start, end and size match"
                         } else {
-                            "same name and size"
+                            "same name and size, not checked"
                         })
                         .font(theme::MONO_SMALL)
                         .color(p.muted),
@@ -652,13 +692,18 @@ fn reclaim_card(s: &State, m: &StorageModel, root: &Path, online: bool) -> El {
                     .color(p.text2),
             );
         for f in &g.files {
+            let label = if names_differ {
+                format!("{} / {}", place(&f.rel_path), file_name(&f.rel_path))
+            } else {
+                place(&f.rel_path)
+            };
             group = group.child(
                 row()
                     .w_full()
                     .gap(12.0)
                     .center_y()
                     .child(
-                        text(place(&f.rel_path))
+                        text(label)
                             .font(theme::UI)
                             .color(p.text2)
                             .truncate()
@@ -676,11 +721,22 @@ fn reclaim_card(s: &State, m: &StorageModel, root: &Path, online: bool) -> El {
         }
         c = c.child(group);
     }
-    if m.groups.len() > RECLAIM_SHOWN {
+    if s.storage_expand_dupes && total > RECLAIM_MAX {
+        c = c.child(
+            text(format!(
+                "and {} more",
+                format::count((total - RECLAIM_MAX) as u64)
+            ))
+            .key("reclaim-more")
+            .font(theme::UI)
+            .color(p.muted),
+        );
+    }
+    if total > RECLAIM_SHOWN {
         let label = if s.storage_expand_dupes {
             "Show fewer".to_string()
         } else {
-            format!("Show all {}", format::count(m.groups.len() as u64))
+            format!("Show all {}", format::count(total as u64))
         };
         c = c.child(
             text(label.clone())
@@ -852,6 +908,10 @@ mod tests {
     fn place_names_bucket_and_project() {
         assert_eq!(
             place(Path::new("Client Work\\Dance\\RAW\\a.ARW")),
+            "Client Work / Dance / RAW"
+        );
+        assert_eq!(
+            place(Path::new("Client Work\\2026.10.24 Dance\\a.ARW")),
             "Client Work / Dance"
         );
         assert_eq!(place(Path::new("Dump\\import log.txt")), "Dump");
