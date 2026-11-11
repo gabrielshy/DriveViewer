@@ -27,7 +27,7 @@ param(
     [string]$Root = 'F:\',
     [string]$Bucket = 'Client Work',
     [string]$Project = '2026.10.24 Dance Night',
-    [string]$Group = 'RAW',
+    [string]$Group = 'auto',
     [double]$OpenAt = 8.0,
     [ValidateSet('key', 'xy')]
     [string]$TapBy = 'key',
@@ -151,15 +151,39 @@ function Run-Acceptance {
         Abort 'the project already has stars; this script only runs on a project with none (it would not know which stars to remove)'
     }
     $tilePrefix = "ptile-$serial-"
-    $candidates = @($r2a.Elements | Where-Object {
-        $_.key -and $_.key.StartsWith($tilePrefix) -and $_.path -match "/group-\d+-$([regex]::Escape($Group))/" -and
+    # Group 'auto': the first group (document order) with two non-pick tiles that sit fully inside
+    # the window (xy mode also leaves room for the strip, which pushes content down ~220 px).
+    # A named group takes its first two non-pick tiles. Key taps do not depend on position, so
+    # when no group qualifies in key mode the first two non-picks of any group are used.
+    $slack = if ($script:TapBy -eq 'xy') { 220 } else { 0 }
+    $winH = [int]($size -split 'x')[1]
+    $tiles = @($r2a.Elements | Where-Object {
+        $_.key -and $_.key.StartsWith($tilePrefix) -and $_.path -match '/group-\d+-' -and
         ($picks0 -notcontains $_.key.Substring($tilePrefix.Length))
-    } | Select-Object -First 2)
-    if ($candidates.Count -lt 2) { Abort "fewer than two non-pick ptile-* keys in group-$Group" }
+    })
+    $byGroup = [ordered]@{}
+    foreach ($t in $tiles) {
+        $null = $t.path -match '/(group-\d+-[^/]*)/'
+        $g = $Matches[1]
+        if ($Group -ne 'auto' -and $g -notmatch "^group-\d+-$([regex]::Escape($Group))$") { continue }
+        if (-not $byGroup.Contains($g)) { $byGroup[$g] = @() }
+        $byGroup[$g] += $t
+    }
+    $candidates = @()
+    foreach ($g in $byGroup.Keys) {
+        $fit = @($byGroup[$g] | Where-Object { $_.rect[1] -ge 0 -and $_.rect[1] + $_.rect[3] + $slack -le $winH })
+        if ($Group -ne 'auto') { $candidates = @($byGroup[$g] | Select-Object -First 2); break }
+        if ($fit.Count -ge 2) { $candidates = @($fit | Select-Object -First 2); break }
+    }
+    if ($candidates.Count -lt 2 -and $script:TapBy -eq 'key') {
+        $candidates = @($tiles | Where-Object { $byGroup.Contains(($_.path -replace '^.*/(group-\d+-[^/]*)/.*$', '$1')) } | Select-Object -First 2)
+    }
+    if ($candidates.Count -lt 2) { Abort "fewer than two tappable non-pick ptile-* keys in group '$Group'" }
     $rels = @($candidates | ForEach-Object { $_.key.Substring($tilePrefix.Length) })
-    foreach ($c in $candidates) {
-        # The starred strip pushes the groups down by about 200 px once the first star lands.
-        if ($c.rect[1] + $c.rect[3] + 220 -gt 900) { Abort "tile $($c.key) sits too low to tap after the strip appears" }
+    if ($script:TapBy -eq 'xy') {
+        foreach ($c in $candidates) {
+            if ($c.rect[1] + $c.rect[3] + 220 -gt $winH) { Abort "tile $($c.key) sits too low to tap after the strip appears" }
+        }
     }
     Write-Host ("starring: " + ($rels -join ', '))
     $starKeys = @($rels | ForEach-Object { "star-$serial-$_" })
