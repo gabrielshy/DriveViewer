@@ -8,7 +8,8 @@ use rune::{El, ScrollSpec, SurfaceFit, col, el, row, text};
 
 use crate::format;
 use crate::project::{ProjectModel, shot_label};
-use crate::state::{State, ThumbState, close_project, show_more_in, toggle_star_in};
+use crate::shell;
+use crate::state::{State, ThumbState, go_library, show_more_in, toggle_star_in};
 use crate::theme::{self, RADIUS_CONTROL, palette};
 
 use super::card::display_name;
@@ -131,16 +132,10 @@ pub fn tile(
         Some(ThumbState::Pending) => base.fill(p.tile_b),
         _ => base.fill(p.tile_a),
     };
-    // `Tx::open_url` only opens http, https and mailto links, so the file opens through
-    // `explorer`, which hands it to its default app, on a thread of its own. A disconnected
-    // drive has no file to open, so its tiles skip the spawn.
+    // The file opens through `explorer`, which hands it to its default app (see `shell`). A
+    // disconnected drive has no file to open, so its tiles skip the spawn.
     let image = if online {
-        image.on_double_press(move |_s: &mut State| {
-            let full = full.clone();
-            std::thread::spawn(move || {
-                let _ = std::process::Command::new("explorer").arg(&full).spawn();
-            });
-        })
+        image.on_double_press(move |_s: &mut State| shell::open_folder(full.clone()))
     } else {
         image
     }
@@ -255,7 +250,7 @@ pub fn project(s: &State) -> El {
                 .label("Back to the Library")
                 .font(theme::UI)
                 .color(p.text2)
-                .on_press(|s: &mut State| close_project(s)),
+                .on_press(|s: &mut State| go_library(s)),
         )
         .child(text("/").font(theme::UI).color(p.muted))
         .child(text(m.bucket.clone()).font(theme::UI).color(p.text2));
@@ -280,12 +275,7 @@ pub fn project(s: &State) -> El {
     let folder = m.path.clone();
     let mut open = button("project-open", "Open folder", online);
     if online {
-        open = open.on_press_tx(move |_s: &mut State, _tx| {
-            let path = folder.clone();
-            std::thread::spawn(move || {
-                let _ = std::process::Command::new("explorer").arg(&path).spawn();
-            });
-        });
+        open = open.on_press_tx(move |_s: &mut State, _tx| shell::open_folder(folder.clone()));
     }
     let copy_path = m.path.clone();
     let copy = button("project-copy", "Copy path", true).on_press_tx(move |_s: &mut State, tx| {

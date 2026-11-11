@@ -5,16 +5,20 @@ pub mod format;
 pub mod info;
 pub mod previews;
 pub mod project;
+pub mod shell;
 pub mod state;
+pub mod storage;
 pub mod theme;
 pub mod view;
 
 pub use info::{InfoMsg, ProjectInfo};
 pub use project::{Group, ProjectModel, View};
 pub use state::{
-    DriveView, ScanStatus, State, ThumbState, close_project, fixture, open_project, open_starred,
-    plan_previews, poll, setup, show_more_in,
+    DriveView, ScanStatus, State, ThumbState, apply_hash, fixture, go_library, open_project,
+    open_starred, open_storage, plan_previews, poll, run_compare, setup, show_more_in,
+    start_hashing,
 };
+pub use storage::{StorageModel, TreemapCell, TreemapColumn, treemap};
 pub use view::view;
 
 use rune::{AppSpec, Key, KeyEvent, Tx};
@@ -32,10 +36,10 @@ pub fn spec() -> AppSpec<State> {
     }
 }
 
-/// Escape leaves a project or the Starred screen for the Library.
+/// Escape leaves a project, the Starred screen or the Storage screen for the Library.
 pub fn on_key(s: &mut State, ev: &KeyEvent, _tx: &mut Tx) -> bool {
     if ev.key == Key::Escape && s.view != View::Library {
-        close_project(s);
+        go_library(s);
         true
     } else {
         false

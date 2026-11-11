@@ -68,8 +68,19 @@ fn screen(s: &State) -> El {
         .min_h(0.0)
     };
     match &s.view {
-        View::Project { .. } if s.project.is_some() => project::project(s),
+        View::Project { .. } => match s.project {
+            Some(_) => project::project(s),
+            None => scrolled(library::library(s)),
+        },
         View::Starred => scrolled(starred::starred(s)),
-        _ => scrolled(library::library(s)),
+        // Task 4 builds the real Storage screen; until then a placeholder line.
+        View::Storage { serial } => scrolled(
+            col().key("storage-placeholder").padding(28.0).child(
+                text(format!("Storage for drive {serial:08X}"))
+                    .font(theme::UI_MED)
+                    .color(palette().text2),
+            ),
+        ),
+        View::Library => scrolled(library::library(s)),
     }
 }

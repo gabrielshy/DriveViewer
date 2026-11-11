@@ -761,6 +761,7 @@ dependencies = [
  "blake3",
  "dv-cache",
  "dv-drives",
+ "dv-dupes",
  "dv-preview",
  "dv-scan",
  "image",

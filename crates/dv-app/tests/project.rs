@@ -63,7 +63,8 @@ fn clicking_a_card_opens_the_project() {
     assert!(!groups.is_empty(), "a group section");
     assert_eq!(keys_with(&rt, "ptile-").len(), 6, "six tiles");
     assert!(rt.find("rail-info").is_some());
-    assert!(text_present(&rt, "6 files · 6 B"));
+    // Five 1-byte fixture files and DSC06.ARW at 52,428,800 bytes (the dump's duplicate).
+    assert!(text_present(&rt, "6 files · 52 MB"));
 }
 
 #[test]
@@ -144,6 +145,21 @@ fn escape_from_starred_returns_to_library() {
     let mut rt = runtime();
     click(&mut rt, "nav-starred");
     assert_eq!(rt.state.view, View::Starred);
+    rt.key(KeyEvent {
+        key: Key::Escape,
+        mods: Default::default(),
+    });
+    rt.frame(0.016);
+    assert_eq!(rt.state.view, View::Library);
+    assert!(rt.find("shelf-F00DCAFE-Client Work").is_some());
+}
+
+#[test]
+fn nav_storage_opens_storage_and_escape_returns_to_library() {
+    let mut rt = runtime();
+    click(&mut rt, "nav-storage");
+    assert_eq!(rt.state.view, View::Storage { serial: SERIAL });
+    assert!(rt.state.storage.contains_key(&SERIAL));
     rt.key(KeyEvent {
         key: Key::Escape,
         mods: Default::default(),

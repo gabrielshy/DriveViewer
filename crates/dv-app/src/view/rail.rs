@@ -2,7 +2,9 @@ use rune::{El, col, el, row, text};
 
 use crate::format;
 use crate::project::View;
-use crate::state::{DriveView, ScanStatus, State, close_project, open_starred};
+use crate::state::{
+    DriveView, ScanStatus, State, go_library, open_starred, open_storage, storage_serial,
+};
 use crate::theme::{self, RADIUS_CARD, RADIUS_CONTROL, palette};
 
 use super::RAIL_WIDTH;
@@ -26,26 +28,34 @@ pub fn rail(s: &State) -> El {
 
     // Starred files on connected drives: the same list the Starred screen shows.
     let stars: usize = s.visible_starred().count();
-    let on_library = matches!(s.view, View::Library | View::Project { .. });
+    // (library, starred, storage) highlight.
+    let (on_library, on_starred, on_storage) = match s.view {
+        View::Library | View::Project { .. } => (true, false, false),
+        View::Starred => (false, true, false),
+        View::Storage { .. } => (false, false, true),
+    };
     let nav = col()
         .gap(2.0)
         .child(
-            nav_item("nav-library", "Library", on_library, None).on_press(|s: &mut State| {
-                close_project(s);
-                s.view = View::Library;
-            }),
+            nav_item("nav-library", "Library", on_library, None)
+                .on_press(|s: &mut State| go_library(s)),
         )
         .child(
             nav_item(
                 "nav-starred",
                 "Starred",
-                s.view == View::Starred,
+                on_starred,
                 (stars > 0).then_some(stars),
             )
             .on_press(|s: &mut State| open_starred(s)),
         )
-        // Storage arrives in Milestone 4.
-        .child(nav_item("nav-storage", "Storage", false, None));
+        .child(
+            nav_item("nav-storage", "Storage", on_storage, None).on_press(|s: &mut State| {
+                if let Some(serial) = storage_serial(s) {
+                    open_storage(s, serial);
+                }
+            }),
+        );
     rail = rail.child(nav);
 
     let files = s.total_files();

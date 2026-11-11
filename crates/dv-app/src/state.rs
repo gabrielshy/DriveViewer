@@ -5,9 +5,10 @@ use std::time::{Duration, Instant};
 
 use dv_cache::{Cache, path_key};
 use dv_drives::{Drive, DriveEvent};
+use dv_dupes::{HashJob, HashMsg, Hasher};
 use dv_scan::{
     Bucket, Date, FileEntry, FileKind, PICKS, Progress, Project, ScanMsg, Stats, Tree,
-    contact_sheet_picks, scan_in_background,
+    contact_sheet_picks, scan_in_background, size_only_candidates,
 };
 use rune::{Image, ImageCache, Tx, Waker};
 
@@ -15,6 +16,10 @@ use crate::cache_ops::{CacheCmd, CacheOps, StarsMsg};
 use crate::info::{self, InfoMsg};
 use crate::previews::{Pipeline, PreviewJob, PreviewMsg, Tier};
 use crate::project::{ProjectModel, View, carry_shown, group_files, shot_range, show_more};
+use crate::storage::{HashRun, StorageModel, merge_verified};
+
+/// Hashing threads for tier-2 duplicate candidates; separate from the preview workers.
+pub const HASH_WORKERS: usize = 4;
 
 /// Demand-requested tiles kept in `thumbs` beyond the picks; older ones are evicted first.
 pub const DEMAND_CAP: usize = 600;
@@ -90,6 +95,13 @@ pub struct State {
     pub view: View,
     /// The open project, while `view` is `Project`.
     pub project: Option<ProjectModel>,
+    /// The Storage model per drive serial, rebuilt on every scan `Done` for that drive.
+    pub storage: HashMap<u32, StorageModel>,
+    /// The tier-2 hashing pool and its replies; `None` in tests that never ran `setup`.
+    hasher: Option<Hasher>,
+    hrx: Option<Receiver<HashMsg>>,
+    /// The hashing run per drive serial, from its latest `start_hashing`.
+    hashing: HashMap<u32, HashRun>,
     /// Project info replies; `itx` is `None` in tests, so no info worker is spawned there.
     irx: Option<Receiver<InfoMsg>>,
     itx: Option<Sender<InfoMsg>>,
@@ -188,6 +200,15 @@ pub fn setup(s: &mut State, wake: Waker) {
     ));
     let (stx, srx) = mpsc::channel::<StarsMsg>();
     s.srx = Some(srx);
+    // Like the pipeline, the hasher's starter thread opens the cache and spawns the workers.
+    let (htx, hrx) = mpsc::channel::<HashMsg>();
+    s.hrx = Some(hrx);
+    s.hasher = Some(Hasher::start(
+        cache_dir.clone(),
+        HASH_WORKERS,
+        htx,
+        wake.clone(),
+    ));
     s.cache_ops = Some(CacheOps::start(cache_dir, stx, wake.clone()));
     let (itx, irx) = mpsc::channel::<InfoMsg>();
     s.itx = Some(itx);
@@ -324,6 +345,7 @@ pub fn apply_drive(s: &mut State, e: DriveEvent) -> bool {
             if let Some(p) = s.pipeline.as_ref() {
                 p.cancel(serial);
             }
+            stop_hashing(s, serial);
             true
         }
     }
@@ -371,6 +393,8 @@ pub fn apply_gen(s: &mut State, serial: u32, generation: u32, msg: ScanMsg) -> b
     if plan {
         resolve_starred(s);
         plan_previews(s, serial);
+        rebuild_storage(s, serial);
+        start_hashing(s, serial);
         rebuild_project(s, serial);
         drop_failed_visible(s, serial);
         refresh_visible_tiles(s, serial);
@@ -406,7 +430,7 @@ fn rebuild_project(s: &mut State, serial: u32) {
             .map(|p| (b.name.clone(), p))
     });
     let Some((bucket, project)) = found else {
-        close_project(s);
+        go_library(s);
         return;
     };
     let mut groups = group_files(&root, project);
@@ -1003,8 +1027,9 @@ fn spawn_info(s: &State, serial: u32, root: PathBuf, rel: PathBuf, samples: info
     }
 }
 
-/// Back to the Library. Tiles stay in `thumbs` for a quick reopen.
-pub fn close_project(s: &mut State) {
+/// Back to the Library from any screen; closes the open project. Tiles stay in `thumbs` for a
+/// quick reopen.
+pub fn go_library(s: &mut State) {
     s.view = View::Library;
     s.project = None;
 }
@@ -1039,6 +1064,185 @@ pub fn open_starred(s: &mut State) {
     for serial in serials {
         refresh_visible_tiles(s, serial);
     }
+}
+
+/// The drive the Storage nav opens: the first connected drive, else the first drive at all.
+pub fn storage_serial(s: &State) -> Option<u32> {
+    s.drives
+        .iter()
+        .find(|d| d.status != ScanStatus::Disconnected)
+        .or_else(|| s.drives.first())
+        .map(|d| d.drive.serial)
+}
+
+/// Opens the Storage screen for the drive with `serial`, building its model from the tree when
+/// none is cached yet. False (and the view unchanged) for an unknown serial.
+pub fn open_storage(s: &mut State, serial: u32) -> bool {
+    let Some(d) = s.drives.iter().find(|d| d.drive.serial == serial) else {
+        return false;
+    };
+    if !s.storage.contains_key(&serial)
+        && let Some(m) = StorageModel::build(d)
+    {
+        s.storage.insert(serial, m);
+    }
+    s.view = View::Storage { serial };
+    s.project = None;
+    true
+}
+
+/// After a scan's `Done`: the drive's Storage model from its new tree (hashing state and the
+/// Compare panel start over).
+fn rebuild_storage(s: &mut State, serial: u32) {
+    let Some(m) = s
+        .drives
+        .iter()
+        .find(|d| d.drive.serial == serial)
+        .and_then(StorageModel::build)
+    else {
+        return;
+    };
+    s.storage.insert(serial, m);
+}
+
+/// Compares the dump day of `date` with its overlapping project (the first, biggest, overlap of
+/// that date) by name and size and stores the result on the drive's model. Pure, over the
+/// tree in memory. False when there is no such model, overlap or project.
+pub fn run_compare(s: &mut State, serial: u32, date: Date) -> bool {
+    let Some(tree) = s
+        .drives
+        .iter()
+        .find(|d| d.drive.serial == serial)
+        .and_then(|d| d.tree.as_ref())
+    else {
+        return false;
+    };
+    let Some(m) = s.storage.get(&serial) else {
+        return false;
+    };
+    let Some(ov) = m.overlaps.iter().find(|o| o.day.date == date) else {
+        return false;
+    };
+    let Some(project) = tree
+        .buckets
+        .iter()
+        .flat_map(|b| &b.projects)
+        .find(|p| p.path == ov.project_path)
+    else {
+        return false;
+    };
+    let result = dv_scan::compare(&ov.day.files, &project.files);
+    if let Some(m) = s.storage.get_mut(&serial) {
+        m.compare = Some((date, result));
+    }
+    true
+}
+
+/// After a scan's `Done` (and `plan_previews`): queues the drive's tier-2 candidates (same
+/// size, different names) for head-and-tail hashing against the drive's live root, and records
+/// how many files are pending on its Storage model. Skipped unless the scan is `Done`.
+pub fn start_hashing(s: &mut State, serial: u32) {
+    let Some(d) = s.drives.iter().find(|d| d.drive.serial == serial) else {
+        return;
+    };
+    if d.status != ScanStatus::Done {
+        return;
+    }
+    let Some(tree) = d.tree.as_ref() else {
+        return;
+    };
+    let root = d.drive.root();
+    let letter = d.drive.letter;
+    let sets = size_only_candidates(tree);
+    let jobs: Vec<HashJob> = sets
+        .iter()
+        .flatten()
+        .map(|f| HashJob {
+            serial,
+            root: root.clone(),
+            entry: f.clone(),
+        })
+        .collect();
+    let n = jobs.len();
+    if std::env::var_os("DV_TIMING").is_some() {
+        eprintln!("dv: hashing {n} candidates for {letter}:");
+    }
+    begin_hashing(s, serial, sets);
+    if let Some(h) = s.hasher.as_ref() {
+        // Jobs still queued from an earlier scan of this drive are superseded.
+        h.cancel(serial);
+        h.submit(jobs);
+    }
+    if n == 0 {
+        log_hashing_complete(s, serial);
+    }
+}
+
+/// Installs a fresh hashing run for `sets` and sets the model's pending count.
+fn begin_hashing(s: &mut State, serial: u32, sets: Vec<Vec<FileEntry>>) {
+    let run = HashRun::new(sets);
+    let n = run.set_of.len();
+    s.hashing.insert(serial, run);
+    if let Some(m) = s.storage.get_mut(&serial) {
+        m.candidates_pending = n;
+    }
+}
+
+/// A removed drive: drops its queued hash jobs and its run; nothing is pending any more.
+fn stop_hashing(s: &mut State, serial: u32) {
+    if let Some(h) = s.hasher.as_ref() {
+        h.cancel(serial);
+    }
+    s.hashing.remove(&serial);
+    if let Some(m) = s.storage.get_mut(&serial) {
+        m.candidates_pending = 0;
+    }
+}
+
+/// `DV_TIMING` only: the run's time to completion, its verified groups and their bytes.
+fn log_hashing_complete(s: &State, serial: u32) {
+    if std::env::var_os("DV_TIMING").is_none() {
+        return;
+    }
+    let (Some(run), Some(m)) = (s.hashing.get(&serial), s.storage.get(&serial)) else {
+        return;
+    };
+    let verified = m.groups.iter().filter(|g| g.verified);
+    let groups = verified.clone().count();
+    let bytes: u64 = verified.map(|g| g.reclaimable()).sum();
+    eprintln!(
+        "dv: hashing complete in {} ms: {groups} verified groups, {bytes} recoverable",
+        run.started.elapsed().as_millis()
+    );
+}
+
+/// One hash result. Stored per `(serial, rel_path)` in the drive's run; when it completes its
+/// candidate set, the set's equal hashes become verified groups merged into the model's groups.
+/// Ignored (false) unless the drive's scan is `Done` with a model and a run that holds the file
+/// unresolved; true otherwise (the pending count dropped).
+pub fn apply_hash(s: &mut State, m: HashMsg) -> bool {
+    let done = s
+        .drives
+        .iter()
+        .any(|d| d.drive.serial == m.serial && d.status == ScanStatus::Done);
+    if !done || !s.storage.contains_key(&m.serial) {
+        return false;
+    }
+    let Some(run) = s.hashing.get_mut(&m.serial) else {
+        return false;
+    };
+    let Some(verified) = run.record(m.rel_path, m.result.ok()) else {
+        return false;
+    };
+    let Some(model) = s.storage.get_mut(&m.serial) else {
+        return false;
+    };
+    model.candidates_pending = model.candidates_pending.saturating_sub(1);
+    merge_verified(&mut model.groups, verified);
+    if model.candidates_pending == 0 {
+        log_hashing_complete(s, m.serial);
+    }
+    true
 }
 
 /// The files the open project's groups show (`files[..shown]` of each group).
@@ -1186,6 +1390,12 @@ fn drain(s: &mut State) -> bool {
             changed |= apply_stars(s, m);
         }
     }
+    if let Some(hrx) = s.hrx.as_ref() {
+        let pending: Vec<HashMsg> = hrx.try_iter().collect();
+        for m in pending {
+            changed |= apply_hash(s, m);
+        }
+    }
     if let Some(irx) = s.irx.as_ref() {
         let pending: Vec<InfoMsg> = irx.try_iter().collect();
         for m in pending {
@@ -1270,8 +1480,51 @@ fn proj(bucket: &str, name: &str, date: Option<(i32, u32, u32)>, stats: Stats) -
             f.modified = std::time::UNIX_EPOCH
                 + std::time::Duration::from_secs(1_792_864_800 + 60 * i as u64);
         }
+        // A real-sized raw that the card dump also holds (same name and size), so the Storage
+        // screen has a tier-1 duplicate and a compare match.
+        p.files[5].size = FIXTURE_DUP_SIZE;
     }
     p
+}
+
+/// The size of `DSC06.ARW` in Dance Night and in the fixture's dump day.
+const FIXTURE_DUP_SIZE: u64 = 52_428_800;
+
+/// The fixture's card dump: project `2026` holding the day `2026-10-24` (three raws, one of
+/// them Dance Night's `DSC06.ARW`), plus a loose import log in the bucket.
+fn fixture_dump() -> Bucket {
+    let raw = |name: &str, size: u64, minute: u64| FileEntry {
+        rel_path: PathBuf::from(format!("Dump\\2026\\2026-10-24\\{name}")),
+        size,
+        modified: std::time::UNIX_EPOCH
+            + std::time::Duration::from_secs(1_792_864_800 + 60 * minute),
+        kind: FileKind::Raw,
+    };
+    let files = vec![
+        raw("DSC06.ARW", FIXTURE_DUP_SIZE, 5),
+        raw("DSC07.ARW", 48_234_496, 6),
+        raw("DSC08.ARW", 50_331_648, 7),
+    ];
+    let bytes = files.iter().map(|f| f.size).sum();
+    let log = FileEntry {
+        rel_path: PathBuf::from("Dump\\import log.txt"),
+        size: 2_048,
+        modified: std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_792_900_000),
+        kind: FileKind::Other,
+    };
+    Bucket {
+        name: "Dump".into(),
+        path: PathBuf::from("F:\\Dump"),
+        loose: st(1, log.size, 0, 0, 0),
+        loose_files: vec![log],
+        projects: vec![Project {
+            name: "2026".into(),
+            path: PathBuf::from("F:\\Dump\\2026"),
+            date: None,
+            stats: st(3, bytes, 0, 3, 0),
+            files,
+        }],
+    }
 }
 
 fn proj_files(bucket: &str, name: &str, date: Option<(i32, u32, u32)>, stats: Stats) -> Project {
@@ -1369,7 +1622,7 @@ pub fn fixture(s: &mut State) {
     };
     let tree = Tree {
         root: PathBuf::from("F:\\"),
-        buckets: vec![client, gym],
+        buckets: vec![client, gym, fixture_dump()],
         loose: st(1, 97, 0, 0, 0),
         loose_files: Vec::new(),
         empty_dirs: Vec::new(),
@@ -1408,12 +1661,15 @@ mod tests {
     }
 
     #[test]
-    fn fixture_has_one_drive_with_two_buckets() {
+    fn fixture_has_one_drive_with_three_buckets() {
         let mut s = State::default();
         fixture(&mut s);
         assert_eq!(s.drives.len(), 1);
         let tree = s.drives[0].tree.as_ref().unwrap();
-        assert_eq!(tree.buckets.len(), 2);
+        assert_eq!(tree.buckets.len(), 3);
+        assert_eq!(tree.buckets[2].name, "Dump");
+        assert_eq!(tree.buckets[2].projects[0].files.len(), 3);
+        assert_eq!(tree.buckets[2].loose_files.len(), 1);
         assert_eq!(tree.buckets[0].name, "Client Work");
         assert_eq!(s.drives[0].status, ScanStatus::Done);
         assert_eq!(tree.buckets[0].projects.len(), 6);
@@ -1805,7 +2061,7 @@ mod tests {
         assert!(!apply(&mut s, serial, ScanMsg::Done(empty)));
         assert_eq!(
             s.drives[0].tree.as_ref().unwrap().buckets.len(),
-            2,
+            3,
             "last good tree kept"
         );
     }
@@ -1868,7 +2124,7 @@ mod tests {
             stale,
             ScanMsg::Done(empty_tree())
         ));
-        assert_eq!(s.drives[0].tree.as_ref().unwrap().buckets.len(), 2);
+        assert_eq!(s.drives[0].tree.as_ref().unwrap().buckets.len(), 3);
         let cur = s.drives[0].scan_gen;
         assert!(apply_gen(&mut s, serial, cur, ScanMsg::Done(empty_tree())));
         assert_eq!(s.drives[0].tree.as_ref().unwrap().buckets.len(), 0);
@@ -2169,7 +2425,7 @@ mod tests {
         }
         assert_eq!(s.demand_order.len(), 6);
 
-        close_project(&mut s);
+        go_library(&mut s);
         assert_eq!(s.view, View::Library);
         assert!(s.project.is_none());
         assert_eq!(s.thumbs.len(), 6, "tiles stay cached");
@@ -2360,7 +2616,7 @@ mod tests {
             assert!(s.thumbs.contains_key(&(serial, rel.clone())));
         }
         // Closing frees the protection: the next request evicts the oldest off-screen tiles.
-        close_project(&mut s);
+        go_library(&mut s);
         let extra = FileEntry {
             rel_path: PathBuf::from("X\\extra.jpg"),
             size: 1,
@@ -2838,5 +3094,278 @@ mod tests {
         assert!(!apply_drive(&mut s, DriveEvent::Arrived(d.clone())));
         assert!(apply_drive(&mut s, DriveEvent::Removed(d.serial)));
         assert!(!apply_drive(&mut s, DriveEvent::Removed(d.serial)));
+    }
+
+    /// Compile-time check: adding a `View` variant breaks this match until it is handled.
+    fn view_name(v: &View) -> &'static str {
+        match v {
+            View::Library => "library",
+            View::Project { .. } => "project",
+            View::Starred => "starred",
+            View::Storage { .. } => "storage",
+        }
+    }
+
+    const FX: u32 = 0xF00D_CAFE;
+    const MIB: u64 = 1024 * 1024;
+
+    fn oct24() -> Date {
+        Date {
+            year: 2026,
+            month: 10,
+            day: 24,
+        }
+    }
+
+    fn raw(rel: &str, size: u64) -> FileEntry {
+        FileEntry {
+            rel_path: PathBuf::from(rel),
+            size,
+            modified: std::time::UNIX_EPOCH,
+            kind: FileKind::Raw,
+        }
+    }
+
+    fn hash_msg(serial: u32, rel: &str, h: u8) -> HashMsg {
+        HashMsg {
+            serial,
+            rel_path: PathBuf::from(rel),
+            result: Ok([h; 32]),
+        }
+    }
+
+    /// A one-project tree whose files are all tier-2 candidates of one size.
+    fn candidate_tree(names: &[&str]) -> Tree {
+        let files: Vec<FileEntry> = names
+            .iter()
+            .map(|n| raw(&format!("Gym\\Meet\\{n}"), 3 * MIB))
+            .collect();
+        Tree {
+            root: PathBuf::from("F:\\"),
+            buckets: vec![Bucket {
+                name: "Gym".into(),
+                path: PathBuf::from("F:\\Gym"),
+                projects: vec![Project {
+                    name: "Meet".into(),
+                    path: PathBuf::from("F:\\Gym\\Meet"),
+                    date: None,
+                    stats: st(names.len() as u64, 3 * MIB * names.len() as u64, 0, 0, 0),
+                    files,
+                }],
+                loose: Stats::default(),
+                loose_files: Vec::new(),
+            }],
+            loose: Stats::default(),
+            loose_files: Vec::new(),
+            empty_dirs: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn view_names_cover_every_variant() {
+        assert_eq!(view_name(&View::Storage { serial: 1 }), "storage");
+        assert_eq!(view_name(&View::default()), "library");
+    }
+
+    #[test]
+    fn open_storage_builds_the_model_and_go_library_leaves_it() {
+        let mut s = State::default();
+        fixture(&mut s);
+        assert!(!open_storage(&mut s, 7), "unknown serial");
+        assert_eq!(s.view, View::Library);
+        assert_eq!(storage_serial(&s), Some(FX));
+        assert!(open_storage(&mut s, FX));
+        assert_eq!(s.view, View::Storage { serial: FX });
+        assert!(s.storage.contains_key(&FX));
+        go_library(&mut s);
+        assert_eq!(s.view, View::Library);
+        assert!(s.project.is_none());
+    }
+
+    #[test]
+    fn storage_model_on_the_fixture_finds_the_overlap_and_the_tier_one_group() {
+        let mut s = State::default();
+        fixture(&mut s);
+        let m = StorageModel::build(&s.drives[0]).unwrap();
+        assert_eq!(m.serial, FX);
+        assert_eq!(m.used, 1_270_000_000_000);
+        assert_eq!(m.overlaps.len(), 1);
+        assert_eq!(m.overlaps[0].day.date, oct24());
+        assert_eq!(m.overlaps[0].project_name, "2026.10.24 Dance Night");
+        assert_eq!(m.groups.len(), 1);
+        assert!(!m.groups[0].verified);
+        assert_eq!(m.groups[0].size, FIXTURE_DUP_SIZE);
+        assert_eq!(m.groups[0].files.len(), 2);
+        assert_eq!(m.candidates_pending, 0);
+        assert_eq!(m.housekeeping.loose_files.len(), 1);
+        assert_eq!(m.largest.len(), 8);
+        assert_eq!(m.largest[0].0, "2026.10.24 Dance Night");
+
+        let cols: Vec<&str> = m.columns.iter().map(|c| c.bucket.as_str()).collect();
+        assert_eq!(cols, vec!["Client Work", "Gym", "Dump"]);
+        let client: Vec<&str> = m.columns[0]
+            .cells
+            .iter()
+            .map(|c| c.project.as_deref().unwrap())
+            .collect();
+        assert_eq!(client.last(), Some(&"2 smaller"), "the two Julian shoots");
+        let dump = &m.columns[2].cells;
+        assert!(dump[0].matched_dump);
+        assert_eq!(dump[0].project.as_deref(), Some("2026"));
+
+        let mut empty = s.drives[0].clone();
+        empty.tree = None;
+        assert!(StorageModel::build(&empty).is_none());
+    }
+
+    #[test]
+    fn run_compare_stores_the_result_for_the_overlap() {
+        let mut s = State::default();
+        fixture(&mut s);
+        assert!(!run_compare(&mut s, FX, oct24()), "no model yet");
+        open_storage(&mut s, FX);
+        let other = Date {
+            year: 2020,
+            month: 1,
+            day: 1,
+        };
+        assert!(!run_compare(&mut s, FX, other));
+        assert!(run_compare(&mut s, FX, oct24()));
+        let (date, c) = s.storage[&FX].compare.clone().unwrap();
+        assert_eq!(date, oct24());
+        assert_eq!(c.matched.len(), 1);
+        assert_eq!(c.matched_bytes, FIXTURE_DUP_SIZE);
+        assert_eq!(c.dump_only.len(), 2);
+        assert_eq!(c.project_only.len(), 5);
+    }
+
+    #[test]
+    fn apply_hash_groups_equal_hashes_into_a_verified_group() {
+        let mut s = State::default();
+        fixture(&mut s);
+        open_storage(&mut s, FX);
+        let big = 200 * MIB;
+        begin_hashing(
+            &mut s,
+            FX,
+            vec![
+                vec![
+                    raw("A\\x.ARW", big),
+                    raw("B\\y.ARW", big),
+                    raw("C\\z.ARW", big),
+                ],
+                vec![raw("A\\lone.ARW", 2 * MIB), raw("B\\other.ARW", 2 * MIB)],
+            ],
+        );
+        assert_eq!(s.storage[&FX].candidates_pending, 5);
+        assert!(!apply_hash(&mut s, hash_msg(FX, "nowhere.ARW", 1)));
+        assert!(
+            !apply_hash(&mut s, hash_msg(7, "A\\x.ARW", 1)),
+            "unknown serial"
+        );
+        assert!(apply_hash(&mut s, hash_msg(FX, "A\\x.ARW", 1)));
+        assert!(apply_hash(&mut s, hash_msg(FX, "B\\y.ARW", 2)));
+        assert_eq!(
+            s.storage[&FX].groups.len(),
+            1,
+            "set incomplete: tier 1 only"
+        );
+        assert!(apply_hash(&mut s, hash_msg(FX, "C\\z.ARW", 1)));
+        assert!(
+            !apply_hash(&mut s, hash_msg(FX, "C\\z.ARW", 1)),
+            "already resolved"
+        );
+        let m = &s.storage[&FX];
+        assert_eq!(m.candidates_pending, 2);
+        assert_eq!(m.groups.len(), 2);
+        assert!(m.groups[0].verified, "bigger reclaimable sorts first");
+        let names: Vec<&Path> = m.groups[0]
+            .files
+            .iter()
+            .map(|f| f.rel_path.as_path())
+            .collect();
+        assert_eq!(names, vec![Path::new("A\\x.ARW"), Path::new("C\\z.ARW")]);
+        assert!(!m.groups[1].verified);
+
+        // A lone hash and a failure make no group.
+        assert!(apply_hash(&mut s, hash_msg(FX, "A\\lone.ARW", 3)));
+        assert!(apply_hash(
+            &mut s,
+            HashMsg {
+                serial: FX,
+                rel_path: PathBuf::from("B\\other.ARW"),
+                result: Err("changed".into()),
+            }
+        ));
+        assert_eq!(s.storage[&FX].groups.len(), 2);
+        assert_eq!(s.storage[&FX].candidates_pending, 0);
+    }
+
+    #[test]
+    fn removal_cancels_hashing_and_later_results_are_ignored() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = State::default();
+        fixture(&mut s);
+        let (htx, _hrx) = mpsc::channel();
+        s.hasher = Some(Hasher::start(
+            dir.path().to_path_buf(),
+            1,
+            htx,
+            Arc::new(|| {}),
+        ));
+        open_storage(&mut s, FX);
+        begin_hashing(&mut s, FX, vec![vec![raw("a.ARW", MIB), raw("b.ARW", MIB)]]);
+        assert!(apply_drive(&mut s, DriveEvent::Removed(FX)));
+        assert!(!s.hashing.contains_key(&FX));
+        assert_eq!(s.storage[&FX].candidates_pending, 0);
+        assert!(!apply_hash(&mut s, hash_msg(FX, "a.ARW", 1)));
+        if let Some(h) = s.hasher.take() {
+            h.shutdown();
+        }
+    }
+
+    #[test]
+    fn done_rebuilds_the_model_and_starts_hashing_with_fresh_results() {
+        let mut s = State::default();
+        fixture(&mut s);
+        let serial = FX;
+        assert!(apply(
+            &mut s,
+            serial,
+            ScanMsg::Done(candidate_tree(&["a.ARW", "b.ARW"]))
+        ));
+        let m = &s.storage[&serial];
+        assert_eq!(m.candidates_pending, 2);
+        assert!(m.overlaps.is_empty(), "rebuilt from the new tree");
+        assert!(apply_hash(&mut s, hash_msg(serial, "Gym\\Meet\\a.ARW", 1)));
+        assert_eq!(s.storage[&serial].candidates_pending, 1);
+
+        // A rescan without `a.ARW`: its stale hash is gone with the old run.
+        assert!(apply(
+            &mut s,
+            serial,
+            ScanMsg::Done(candidate_tree(&["b.ARW", "c.ARW"]))
+        ));
+        assert_eq!(s.storage[&serial].candidates_pending, 2);
+        assert!(!apply_hash(&mut s, hash_msg(serial, "Gym\\Meet\\a.ARW", 1)));
+        assert!(s.hashing[&serial].results.is_empty());
+        assert!(apply_hash(&mut s, hash_msg(serial, "Gym\\Meet\\b.ARW", 4)));
+        assert!(apply_hash(&mut s, hash_msg(serial, "Gym\\Meet\\c.ARW", 4)));
+        let m = &s.storage[&serial];
+        assert_eq!(m.candidates_pending, 0);
+        assert_eq!(m.groups.len(), 1);
+        assert!(m.groups[0].verified);
+    }
+
+    #[test]
+    fn start_hashing_skips_a_drive_that_is_not_done() {
+        let mut s = State::default();
+        fixture(&mut s);
+        open_storage(&mut s, FX);
+        s.drives[0].status = ScanStatus::Scanning;
+        s.drives[0].tree = Some(candidate_tree(&["a.ARW", "b.ARW"]));
+        start_hashing(&mut s, FX);
+        assert!(!s.hashing.contains_key(&FX));
+        assert_eq!(s.storage[&FX].candidates_pending, 0);
     }
 }
