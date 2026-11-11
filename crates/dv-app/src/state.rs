@@ -1301,6 +1301,7 @@ pub fn fixture(s: &mut State) {
         name: "Client Work".into(),
         path: PathBuf::from("F:\\Client Work"),
         loose: Stats::default(),
+        loose_files: Vec::new(),
         projects: vec![
             proj(
                 "Client Work",
@@ -1344,6 +1345,7 @@ pub fn fixture(s: &mut State) {
         name: "Gym".into(),
         path: PathBuf::from("F:\\Gym"),
         loose: Stats::default(),
+        loose_files: Vec::new(),
         projects: vec![
             proj(
                 "Gym",
@@ -1369,6 +1371,8 @@ pub fn fixture(s: &mut State) {
         root: PathBuf::from("F:\\"),
         buckets: vec![client, gym],
         loose: st(1, 97, 0, 0, 0),
+        loose_files: Vec::new(),
+        empty_dirs: Vec::new(),
     };
     let stats = tree.stats();
     s.drives = vec![DriveView {
@@ -1513,6 +1517,8 @@ mod tests {
             root: PathBuf::from("F:\\"),
             buckets: Vec::new(),
             loose: Stats::default(),
+            loose_files: Vec::new(),
+            empty_dirs: Vec::new(),
         };
         apply(&mut s, 42, ScanMsg::Done(tree));
         assert_eq!(s.drives[0].status, ScanStatus::Done);
@@ -1589,8 +1595,11 @@ mod tests {
                 path: PathBuf::from("F:\\Gym"),
                 projects: vec![project],
                 loose: Stats::default(),
+                loose_files: Vec::new(),
             }],
             loose: Stats::default(),
+            loose_files: Vec::new(),
+            empty_dirs: Vec::new(),
         };
         apply(&mut s, 42, ScanMsg::Done(tree));
 
@@ -1679,8 +1688,11 @@ mod tests {
                         files,
                     }],
                     loose: Stats::default(),
+                    loose_files: Vec::new(),
                 }],
                 loose: Stats::default(),
+                loose_files: Vec::new(),
+                empty_dirs: Vec::new(),
             }),
             progress: Progress::default(),
             status: ScanStatus::Done,
@@ -1787,6 +1799,8 @@ mod tests {
             root: PathBuf::from("F:\\"),
             buckets: vec![],
             loose: Stats::default(),
+            loose_files: Vec::new(),
+            empty_dirs: Vec::new(),
         };
         assert!(!apply(&mut s, serial, ScanMsg::Done(empty)));
         assert_eq!(
@@ -1836,6 +1850,8 @@ mod tests {
             root: PathBuf::from("F:\\"),
             buckets: vec![],
             loose: Stats::default(),
+            loose_files: Vec::new(),
+            empty_dirs: Vec::new(),
         }
     }
 

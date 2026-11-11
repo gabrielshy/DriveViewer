@@ -57,6 +57,8 @@ pub struct Bucket {
     pub projects: Vec<Project>,
     /// Files sitting directly in the bucket, not in a project folder.
     pub loose: Stats,
+    /// The files counted in `loose`.
+    pub loose_files: Vec<FileEntry>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -65,6 +67,10 @@ pub struct Tree {
     pub buckets: Vec<Bucket>,
     /// Files sitting at the drive root.
     pub loose: Stats,
+    /// The files counted in `loose`.
+    pub loose_files: Vec<FileEntry>,
+    /// Topmost directories (relative to root) with no files anywhere beneath them.
+    pub empty_dirs: Vec<PathBuf>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -152,10 +158,21 @@ impl Walker<'_> {
     }
 
     /// Counts files under `dir` into `stats` and appends a `FileEntry` for each to `out`.
-    fn walk(&mut self, root: &Path, dir: &Path, stats: &mut Stats, out: &mut Vec<FileEntry>) {
+    /// Returns false only when `dir` was read and holds no files anywhere beneath it; such a
+    /// directory is left for the caller to record as empty (its empty descendants are not).
+    fn walk(
+        &mut self,
+        root: &Path,
+        dir: &Path,
+        stats: &mut Stats,
+        out: &mut Vec<FileEntry>,
+        empty: &mut Vec<PathBuf>,
+    ) -> bool {
         let Ok(entries) = fs::read_dir(dir) else {
-            return;
+            return true;
         };
+        let mark = empty.len();
+        let mut any = false;
         for entry in entries.flatten() {
             let Ok(ft) = entry.file_type() else { continue };
             if ft.is_symlink() {
@@ -163,17 +180,18 @@ impl Walker<'_> {
             }
             let path = entry.path();
             if ft.is_dir() {
-                self.walk(root, &path, stats, out);
+                if self.walk(root, &path, stats, out, empty) {
+                    any = true;
+                } else {
+                    empty.push(rel_to(root, &path));
+                }
             } else if let Ok(meta) = entry.metadata() {
+                any = true;
                 let len = meta.len();
                 let kind = kind_of(&path);
                 stats.add(kind, len);
-                let rel_path = path
-                    .strip_prefix(root)
-                    .map(Path::to_path_buf)
-                    .unwrap_or_else(|_| path.clone());
                 out.push(FileEntry {
-                    rel_path,
+                    rel_path: rel_to(root, &path),
                     size: len,
                     modified: meta.modified().unwrap_or(SystemTime::UNIX_EPOCH),
                     kind,
@@ -181,6 +199,25 @@ impl Walker<'_> {
                 self.tick(len);
             }
         }
+        if !any {
+            empty.truncate(mark);
+        }
+        any
+    }
+}
+
+fn rel_to(root: &Path, path: &Path) -> PathBuf {
+    path.strip_prefix(root)
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|_| path.to_path_buf())
+}
+
+fn file_entry(root: &Path, path: &Path, meta: &fs::Metadata) -> FileEntry {
+    FileEntry {
+        rel_path: rel_to(root, path),
+        size: meta.len(),
+        modified: meta.modified().unwrap_or(SystemTime::UNIX_EPOCH),
+        kind: kind_of(path),
     }
 }
 
@@ -204,6 +241,8 @@ pub fn scan(root: &Path, on_progress: &mut dyn FnMut(Progress)) -> io::Result<Tr
         root: root.to_path_buf(),
         buckets: Vec::new(),
         loose: Stats::default(),
+        loose_files: Vec::new(),
+        empty_dirs: Vec::new(),
     };
 
     let mut top: Vec<fs::DirEntry> = fs::read_dir(root)?.flatten().collect();
@@ -218,6 +257,8 @@ pub fn scan(root: &Path, on_progress: &mut dyn FnMut(Progress)) -> io::Result<Tr
         if !ft.is_dir() {
             if let Ok(meta) = entry.metadata() {
                 tree.loose.add(kind_of(&entry.path()), meta.len());
+                tree.loose_files
+                    .push(file_entry(root, &entry.path(), &meta));
                 walker.tick(meta.len());
             }
             continue;
@@ -228,8 +269,13 @@ pub fn scan(root: &Path, on_progress: &mut dyn FnMut(Progress)) -> io::Result<Tr
             path: entry.path(),
             projects: Vec::new(),
             loose: Stats::default(),
+            loose_files: Vec::new(),
         };
+        let mark = tree.empty_dirs.len();
+        let mut bucket_any = false;
+        let mut bucket_read = false;
         if let Ok(children) = fs::read_dir(&bucket.path) {
+            bucket_read = true;
             for child in children.flatten() {
                 let Ok(cft) = child.file_type() else { continue };
                 if cft.is_symlink() {
@@ -239,7 +285,11 @@ pub fn scan(root: &Path, on_progress: &mut dyn FnMut(Progress)) -> io::Result<Tr
                 if cft.is_dir() {
                     let mut stats = Stats::default();
                     let mut files = Vec::new();
-                    walker.walk(root, &cpath, &mut stats, &mut files);
+                    if walker.walk(root, &cpath, &mut stats, &mut files, &mut tree.empty_dirs) {
+                        bucket_any = true;
+                    } else {
+                        tree.empty_dirs.push(rel_to(root, &cpath));
+                    }
                     let pname = name_of(&cpath);
                     bucket.projects.push(Project {
                         date: date_in_name(&pname),
@@ -249,10 +299,16 @@ pub fn scan(root: &Path, on_progress: &mut dyn FnMut(Progress)) -> io::Result<Tr
                         files,
                     });
                 } else if let Ok(meta) = child.metadata() {
+                    bucket_any = true;
                     bucket.loose.add(kind_of(&cpath), meta.len());
+                    bucket.loose_files.push(file_entry(root, &cpath, &meta));
                     walker.tick(meta.len());
                 }
             }
+        }
+        if bucket_read && !bucket_any {
+            tree.empty_dirs.truncate(mark);
+            tree.empty_dirs.push(rel_to(root, &bucket.path));
         }
         bucket.projects.sort_by(|a, b| match (a.date, b.date) {
             (Some(x), Some(y)) => y.cmp(&x),
@@ -442,6 +498,43 @@ mod tests {
         assert_eq!(raw.size, 5000);
         assert_eq!(raw.kind, FileKind::Raw);
         assert!(raw.modified > std::time::UNIX_EPOCH);
+    }
+
+    #[test]
+    fn empty_dirs_are_topmost_and_skip_system_dirs() {
+        let dir = fixture();
+        let r = dir.path();
+        fs::create_dir_all(r.join("Client Work/2026.10.10 Marina Wedding/Empty/Deeper")).unwrap();
+        fs::create_dir_all(r.join("Gym/Nothing")).unwrap();
+        fs::create_dir_all(r.join("Ghost Bucket/Sub")).unwrap();
+        fs::create_dir_all(r.join("$RECYCLE.BIN/empty")).unwrap();
+        let tree = scan(r, &mut |_| {}).unwrap();
+        let mut got: Vec<String> = tree
+            .empty_dirs
+            .iter()
+            .map(|p| p.to_string_lossy().replace('/', "\\"))
+            .collect();
+        got.sort();
+        assert_eq!(
+            got,
+            vec![
+                r"Client Work\2026.10.10 Marina Wedding\Empty",
+                "Ghost Bucket",
+                r"Gym\Nothing",
+            ]
+        );
+    }
+
+    #[test]
+    fn loose_files_are_listed_at_root_and_bucket() {
+        let dir = fixture();
+        let tree = scan(dir.path(), &mut |_| {}).unwrap();
+        assert_eq!(tree.loose_files.len(), 1);
+        assert_eq!(tree.loose_files[0].rel_path, PathBuf::from("READ ME.txt"));
+        assert_eq!(tree.loose_files[0].size, 97);
+        let client = &tree.buckets[0];
+        assert_eq!(client.loose_files.len(), 1);
+        assert!(client.loose_files[0].rel_path.ends_with("stray.jpg"));
     }
 
     #[test]
