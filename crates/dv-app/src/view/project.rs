@@ -345,6 +345,10 @@ pub fn project(s: &State) -> El {
     }
 
     for (i, g) in m.groups.iter().enumerate() {
+        // Only sidecars or documents: nothing to show as tiles (its bytes stay in the totals).
+        if g.files.is_empty() {
+            continue;
+        }
         let tiles = g.files[..g.shown]
             .iter()
             .map(|f| tile(s, "", &at, f, None, None))
@@ -493,15 +497,16 @@ fn info_rail(m: &ProjectModel) -> El {
             1.0 / m.groups.len().max(1) as f32
         };
         bar = bar.child(el().grow(share.max(0.01)).h(8.0).radius(2.0).fill(color));
-        rows = rows.child(kv(
-            &g.name,
-            format!(
-                "{} {} · {}",
-                format::count(g.files.len() as u64),
-                kind_label(&g.files),
-                format::bytes(g.bytes)
-            ),
-        ));
+        let mut detail = format!(
+            "{} {} · {}",
+            format::count(g.files.len() as u64),
+            kind_label(&g.files),
+            format::bytes(g.bytes)
+        );
+        if g.others > 0 {
+            detail.push_str(&format!(" +{} other", format::count(g.others as u64)));
+        }
+        rows = rows.child(kv(&g.name, detail));
     }
     let inside = col()
         .gap(10.0)

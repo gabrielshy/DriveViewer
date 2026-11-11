@@ -24,7 +24,8 @@ pub struct ProjectInfo {
 pub enum InfoMsg {
     Ready {
         serial: u32,
-        path: PathBuf,
+        /// The project's path relative to the drive root, stable across a letter change.
+        rel: PathBuf,
         info: ProjectInfo,
     },
 }
@@ -42,11 +43,12 @@ pub struct Samples {
 }
 
 /// Reads `camera_info` from each sample under `root`, merges, sends `Ready` and wakes. `path` is
-/// the project's path, echoed back so a reply for a project closed meanwhile can be dropped.
+/// the project's drive-relative path `rel`, echoed back so a reply for a project closed
+/// meanwhile can be dropped.
 pub fn spawn(
     serial: u32,
     root: PathBuf,
-    path: PathBuf,
+    rel: PathBuf,
     samples: Samples,
     tx: Sender<InfoMsg>,
     wake: Wake,
@@ -68,7 +70,7 @@ pub fn spawn(
                     .collect()
             };
             let info = merge(read(&samples.camera), read(&samples.software));
-            if tx.send(InfoMsg::Ready { serial, path, info }).is_ok() {
+            if tx.send(InfoMsg::Ready { serial, rel, info }).is_ok() {
                 (*wake)();
             }
         })

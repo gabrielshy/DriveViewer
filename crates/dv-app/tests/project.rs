@@ -200,3 +200,24 @@ fn disconnected_project_disables_open_folder() {
     let (_, copy) = rt.presented("project-copy").unwrap();
     assert!(copy > 0.9, "Copy path stays enabled");
 }
+
+#[test]
+fn a_group_of_only_sidecars_gets_no_grid_section_but_keeps_its_bytes() {
+    let mut s = State::default();
+    fixture(&mut s);
+    let project = &mut s.drives[0].tree.as_mut().unwrap().buckets[0].projects[1];
+    let before: u64 = project.files.iter().map(|f| f.size).sum();
+    project.files.push(dv_scan::FileEntry {
+        rel_path: PathBuf::from("Client Work\\2026.10.24 Dance Night\\Notes\\a.xmp"),
+        size: 1000,
+        modified: std::time::UNIX_EPOCH,
+        kind: dv_scan::FileKind::Other,
+    });
+    assert!(open_project(&mut s, SERIAL, Path::new(DANCE)));
+    let groups = &s.project.as_ref().unwrap().groups;
+    assert_eq!(groups.len(), 2);
+    let bytes: u64 = groups.iter().map(|g| g.bytes).sum();
+    assert_eq!(bytes, before + 1000);
+    let rt = build(s);
+    assert_eq!(keys_with(&rt, "group-"), vec!["group-0-RAW".to_string()]);
+}

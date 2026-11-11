@@ -276,6 +276,7 @@ $tmp = $null
 # run 2's stars persisted), and it is deleted at the end.
 $cacheDir = Join-Path $env:TEMP ("dv-accept-cache-" + [guid]::NewGuid().ToString('N').Substring(0, 8))
 New-Item -ItemType Directory -Force $cacheDir | Out-Null
+$prevCacheDir = $env:DV_CACHE_DIR
 $env:DV_CACHE_DIR = $cacheDir
 Write-Host "cache: $cacheDir"
 try {
@@ -326,7 +327,7 @@ catch [AcceptAbort] {
 finally {
     if ($substLetter) { subst "${substLetter}:" /D | Out-Null }
     if ($tmp) { Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue }
-    Remove-Item Env:\DV_CACHE_DIR -ErrorAction SilentlyContinue
+    if ($null -eq $prevCacheDir) { Remove-Item Env:\DV_CACHE_DIR -ErrorAction SilentlyContinue } else { $env:DV_CACHE_DIR = $prevCacheDir }
     Remove-Item -Recurse -Force -LiteralPath $cacheDir -ErrorAction SilentlyContinue
 }
 

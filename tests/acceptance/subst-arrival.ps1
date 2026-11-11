@@ -43,6 +43,7 @@ $env:DV_TIMING = '1'
 # An isolated cache, deleted at the end: the run never touches the user's stars or previews.
 $cacheDir = Join-Path $env:TEMP ("dv-accept-cache-" + [guid]::NewGuid().ToString('N').Substring(0, 8))
 New-Item -ItemType Directory -Force $cacheDir | Out-Null
+$prevCacheDir = $env:DV_CACHE_DIR
 $env:DV_CACHE_DIR = $cacheDir
 $substActive = $false
 $sw = [Diagnostics.Stopwatch]::StartNew()
@@ -71,7 +72,7 @@ finally {
     Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue
     # Give the app a moment to release the cache files if it is still exiting.
     if ($proc -and -not $proc.HasExited) { $proc.WaitForExit(30000) | Out-Null }
-    Remove-Item Env:\DV_CACHE_DIR -ErrorAction SilentlyContinue
+    if ($null -eq $prevCacheDir) { Remove-Item Env:\DV_CACHE_DIR -ErrorAction SilentlyContinue } else { $env:DV_CACHE_DIR = $prevCacheDir }
     Remove-Item -Recurse -Force -LiteralPath $cacheDir -ErrorAction SilentlyContinue
 }
 $wall = $sw.Elapsed.TotalSeconds
