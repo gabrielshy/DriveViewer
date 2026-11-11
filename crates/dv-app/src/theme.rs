@@ -44,6 +44,9 @@ pub struct Palette {
     pub tile_b: Color,
     /// The translucent dark fill of controls laid over a thumbnail (the star button).
     pub overlay: Color,
+    /// The Storage treemap's dump-day cells that match a project: amber-tinted fill and outline.
+    pub dump_fill: Color,
+    pub dump_outline: Color,
 }
 
 pub fn palette() -> &'static Palette {
@@ -63,6 +66,8 @@ pub fn palette() -> &'static Palette {
         tile_a: c("#242424"),
         tile_b: c("#2A2A2A"),
         overlay: c("#161616").alpha(0.72),
+        dump_fill: c("#4A4038"),
+        dump_outline: c("#7A5A2A"),
     })
 }
 
@@ -109,6 +114,8 @@ mod tests {
             p.accent,
             p.accent_bg,
             p.accent_border,
+            p.dump_fill,
+            p.dump_outline,
         ] {
             assert_eq!(c.a, 1.0);
         }

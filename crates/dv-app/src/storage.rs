@@ -149,6 +149,43 @@ pub fn largest(tree: &Tree) -> Vec<(String, PathBuf, u64)> {
     all
 }
 
+/// The four Housekeeping lists, in the order the card shows them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HkKind {
+    EmptyFolders,
+    Sidecars,
+    Loose,
+    RawNoEdits,
+}
+
+impl HkKind {
+    pub const ALL: [HkKind; 4] = [
+        HkKind::EmptyFolders,
+        HkKind::Sidecars,
+        HkKind::Loose,
+        HkKind::RawNoEdits,
+    ];
+
+    /// The key segment: `hk-{slug}`.
+    pub fn slug(self) -> &'static str {
+        match self {
+            HkKind::EmptyFolders => "empty",
+            HkKind::Sidecars => "sidecars",
+            HkKind::Loose => "loose",
+            HkKind::RawNoEdits => "raw",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            HkKind::EmptyFolders => "Empty folders",
+            HkKind::Sidecars => "Sidecar files with no media",
+            HkKind::Loose => "Files outside any project",
+            HkKind::RawNoEdits => "RAW with no edits",
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct StorageModel {
     pub serial: u32,

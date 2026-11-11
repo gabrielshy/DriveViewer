@@ -1,11 +1,12 @@
 //! The window: a 40 pt title band, the rail, and the content area with the Library, a
-//! project or the Starred screen.
+//! project, the Starred screen or the Storage screen.
 
 pub mod card;
 pub mod library;
 pub mod project;
 pub mod rail;
 pub mod starred;
+pub mod storage;
 
 use rune::{Color, Cx, El, ScrollSpec, col, row, text};
 
@@ -73,14 +74,7 @@ fn screen(s: &State) -> El {
             None => scrolled(library::library(s)),
         },
         View::Starred => scrolled(starred::starred(s)),
-        // Task 4 builds the real Storage screen; until then a placeholder line.
-        View::Storage { serial } => scrolled(
-            col().key("storage-placeholder").padding(28.0).child(
-                text(format!("Storage for drive {serial:08X}"))
-                    .font(theme::UI_MED)
-                    .color(palette().text2),
-            ),
-        ),
+        View::Storage { .. } => scrolled(storage::storage(s)),
         View::Library => scrolled(library::library(s)),
     }
 }

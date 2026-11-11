@@ -16,7 +16,7 @@ use crate::cache_ops::{CacheCmd, CacheOps, StarsMsg};
 use crate::info::{self, InfoMsg};
 use crate::previews::{Pipeline, PreviewJob, PreviewMsg, Tier};
 use crate::project::{ProjectModel, View, carry_shown, group_files, shot_range, show_more};
-use crate::storage::{HashRun, StorageModel, merge_verified};
+use crate::storage::{HashRun, HkKind, StorageModel, merge_verified};
 
 /// Hashing threads for tier-2 duplicate candidates; separate from the preview workers.
 pub const HASH_WORKERS: usize = 4;
@@ -97,6 +97,10 @@ pub struct State {
     pub project: Option<ProjectModel>,
     /// The Storage model per drive serial, rebuilt on every scan `Done` for that drive.
     pub storage: HashMap<u32, StorageModel>,
+    /// The Reclaim card lists every duplicate group, not only the first 12.
+    pub storage_expand_dupes: bool,
+    /// The Housekeeping list expanded on the Storage screen, if any.
+    pub storage_hk_open: Option<HkKind>,
     /// The tier-2 hashing pool and its replies; `None` in tests that never ran `setup`.
     hasher: Option<Hasher>,
     hrx: Option<Receiver<HashMsg>>,

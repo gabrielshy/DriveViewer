@@ -18,7 +18,7 @@ pub use state::{
     open_starred, open_storage, plan_previews, poll, run_compare, setup, show_more_in,
     start_hashing,
 };
-pub use storage::{StorageModel, TreemapCell, TreemapColumn, treemap};
+pub use storage::{HkKind, StorageModel, TreemapCell, TreemapColumn, treemap};
 pub use view::view;
 
 use rune::{AppSpec, Key, KeyEvent, Tx};
@@ -31,7 +31,11 @@ pub fn spec() -> AppSpec<State> {
         setup: Some(setup),
         poll: Some(poll),
         on_key: Some(on_key),
-        scenes: &[("fixture", fixture), ("fixture-project", fixture_project)],
+        scenes: &[
+            ("fixture", fixture),
+            ("fixture-project", fixture_project),
+            ("fixture-storage", fixture_storage),
+        ],
         ..AppSpec::new("DriveViewer", (1440.0, 900.0), State::default, view)
     }
 }
@@ -60,4 +64,10 @@ pub fn fixture_project(s: &mut State) {
         0xF00D_CAFE,
         std::path::Path::new("F:\\Client Work\\2026.10.24 Dance Night"),
     );
+}
+
+/// The fixture on the Storage screen. `--scene fixture-storage` draws it.
+pub fn fixture_storage(s: &mut State) {
+    fixture(s);
+    open_storage(s, 0xF00D_CAFE);
 }
