@@ -48,6 +48,12 @@ accept-storage:
 accept-storage-standin:
     powershell -ExecutionPolicy Bypass -File tests/acceptance/storage.ps1 -StandIn
 
+# Drag a file out of the dragout example into an Explorer window on a fresh temp folder, driving
+# the real mouse with SendInput for about 3 s (hands off the mouse). Passes when the file is
+# copied and the source is still there.
+accept-dragout:
+    powershell -ExecutionPolicy Bypass -File tests/acceptance/dragout.ps1
+
 # The same checks on a generated stand-in drive (12 JPEGs in a temp folder, subst to Q..Z).
 # About four minutes; removes the subst, the folder and the test stars when done.
 accept-project-standin:

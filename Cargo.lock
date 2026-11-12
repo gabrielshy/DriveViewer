@@ -760,6 +760,7 @@ version = "0.1.0"
 dependencies = [
  "blake3",
  "dv-cache",
+ "dv-dragout",
  "dv-drives",
  "dv-dupes",
  "dv-preview",
@@ -779,6 +780,15 @@ dependencies = [
  "dv-preview",
  "rusqlite",
  "tempfile",
+]
+
+[[package]]
+name = "dv-dragout"
+version = "0.1.0"
+dependencies = [
+ "tempfile",
+ "windows",
+ "windows-core",
 ]
 
 [[package]]
