@@ -4,16 +4,18 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant};
 
 use dv_cache::{Cache, path_key};
+use dv_dragout::DragOutcome;
 use dv_drives::{Drive, DriveEvent};
 use dv_dupes::{HashJob, HashMsg, Hasher};
 use dv_scan::{
     Bucket, Date, FileEntry, FileKind, PICKS, Progress, Project, ScanMsg, Stats, Tree,
     contact_sheet_picks, hash_candidates, scan_in_background,
 };
-use rune::{Image, ImageCache, Tx, Waker};
+use rune::{Image, ImageCache, TextEdit, Tx, Waker};
 
 use crate::cache_ops::{CacheCmd, CacheOps, ColorsMsg, Replies, StarsMsg};
-use crate::colors::{self, ColorIndex};
+use crate::collage::{Collage, live_path};
+use crate::colors::{self, ColorIndex, ColorQuery, ColorResult};
 use crate::info::{self, InfoMsg};
 use crate::previews::{Pipeline, PreviewJob, PreviewMsg, Tier};
 use crate::project::{ProjectModel, View, carry_shown, group_files, shot_range, show_more};
@@ -25,6 +27,17 @@ pub const HASH_WORKERS: usize = 2;
 
 /// Demand-requested tiles kept in `thumbs` beyond the picks; older ones are evicted first.
 pub const DEMAND_CAP: usize = 600;
+
+/// Most color search results kept.
+pub const COLOR_LIMIT: usize = 240;
+/// Color results the grid shows before "Show all".
+pub const COLOR_PAGE: usize = 60;
+/// Color results whose tiles are requested (the first ones shown).
+pub const COLOR_THUMBS: usize = 120;
+/// Pointer travel from the press, in points, before a drag-out starts.
+pub const DRAG_THRESHOLD: f32 = 6.0;
+/// How long the tray says "Copied" after a drop, in seconds.
+pub const COPIED_FLASH: f64 = 2.0;
 
 /// Preview worker threads: one per logical core, clamped to 4..=16. JPGs stream through a
 /// 256 KiB buffer and a ~1.5 MB scaled output, so 16 workers cost about 2 MB each, far under
@@ -165,6 +178,38 @@ pub struct State {
     palette_at: Option<f64>,
     /// Colors inserted this session, for the `DV_TIMING` line every 5,000.
     color_inserts: usize,
+    /// The Colors screen's search: color, tolerance and mode.
+    pub color_query: ColorQuery,
+    /// The Colors screen's hex field. `poll` parses it whenever its text changes.
+    pub color_hex: TextEdit,
+    /// The hex text `poll` last looked at.
+    color_hex_seen: String,
+    /// The latest search's results, best first, at most `COLOR_LIMIT`.
+    pub color_hits: Vec<ColorResult>,
+    /// Results the Colors grid shows: `COLOR_PAGE`, or every hit after "Show all".
+    pub color_shown: usize,
+    /// `poll` clock (seconds) of the last search, for the once-a-second refresh.
+    color_query_at: Option<f64>,
+    /// Files gathered for a drag or Copy paths.
+    pub collage: Collage,
+    /// The outcome of the last finished drag-out.
+    pub last_drag: Option<DragOutcome>,
+    /// A drag-out runs; no second one starts until its outcome arrives.
+    pub drag_active: bool,
+    /// The current press already started its drag (one drag per press).
+    drag_pressed: bool,
+    /// Drag outcomes from the drag thread; made by `setup`, or by the first drag without it.
+    drag_rx: Option<Receiver<DragOutcome>>,
+    drag_tx: Option<Sender<DragOutcome>>,
+    /// A `Copied` outcome arrived and `poll` has not stamped its flash yet.
+    drag_fresh: bool,
+    /// `poll` clock until which the tray says "Copied".
+    copied_until: Option<f64>,
+    /// The text the last Copy paths put on the clipboard.
+    pub copied_paths: Option<String>,
+    /// Test-only: what `start_drag` would have handed to the drag thread.
+    #[cfg(test)]
+    pub(crate) drags_started: Vec<Vec<PathBuf>>,
 }
 
 impl State {
@@ -250,6 +295,9 @@ pub fn setup(s: &mut State, wake: Waker) {
     let (pal_tx, pal_rx) = mpsc::channel::<Vec<[f32; 3]>>();
     s.palette_tx = Some(pal_tx);
     s.palette_rx = Some(pal_rx);
+    let (drag_tx, drag_rx) = mpsc::channel::<DragOutcome>();
+    s.drag_tx = Some(drag_tx);
+    s.drag_rx = Some(drag_rx);
     s.cache_ops = Some(CacheOps::start(
         cache_dir,
         Replies {
@@ -1232,6 +1280,264 @@ pub fn open_starred(s: &mut State) {
     }
 }
 
+/// Opens the Colors screen: the hex field shows the query's color when it is empty, and the
+/// search runs at once over the index as it stands.
+pub fn open_colors(s: &mut State) {
+    s.view = View::Colors;
+    s.project = None;
+    if s.color_hex.text.is_empty() {
+        let hex = colors::hex_of(dv_preview::color::oklab_to_srgb(s.color_query.lab));
+        s.color_hex = TextEdit::new(hex.clone());
+        s.color_hex_seen = hex;
+    }
+    s.color_shown = COLOR_PAGE;
+    run_color_query(s);
+}
+
+/// Searches the color index for `color_query` (in memory, at most `COLOR_LIMIT` hits),
+/// resolves each hit against its drive tree (hits no tree holds are dropped), stores them in
+/// `color_hits`, clears `colors_dirty` and, on the Colors screen, asks for the shown tiles.
+pub fn run_color_query(s: &mut State) {
+    let t0 = Instant::now();
+    let hits = colors::query(&s.color_index, &s.color_query, COLOR_LIMIT);
+    // Hit order per (serial, path); one pass over each tree that holds a hit fills them in.
+    let want: HashMap<(u32, &Path), usize> = hits
+        .iter()
+        .enumerate()
+        .map(|(i, h)| ((h.serial, h.rel_path.as_path()), i))
+        .collect();
+    let mut found: Vec<Option<ColorResult>> = vec![None; hits.len()];
+    let serials: HashSet<u32> = hits.iter().map(|h| h.serial).collect();
+    for d in s
+        .drives
+        .iter()
+        .filter(|d| serials.contains(&d.drive.serial))
+    {
+        let serial = d.drive.serial;
+        let Some(tree) = d.tree.as_ref() else {
+            continue;
+        };
+        let mut place = |f: &FileEntry, bucket: &str, project: String, rel: Option<PathBuf>| {
+            if let Some(&i) = want.get(&(serial, f.rel_path.as_path()))
+                && let Some(slots) = s.color_index.get(serial, &f.rel_path)
+            {
+                found[i] = Some(ColorResult {
+                    hit: hits[i].clone(),
+                    file: f.clone(),
+                    bucket: bucket.to_string(),
+                    project,
+                    project_rel: rel,
+                    slots: *slots,
+                });
+            }
+        };
+        for b in &tree.buckets {
+            for pr in &b.projects {
+                if pr
+                    .files
+                    .iter()
+                    .any(|f| want.contains_key(&(serial, f.rel_path.as_path())))
+                {
+                    let name = crate::view::card::display_name(pr);
+                    let rel = project_rel(&tree.root, &pr.path);
+                    for f in &pr.files {
+                        place(f, &b.name, name.clone(), Some(rel.clone()));
+                    }
+                }
+            }
+            for f in &b.loose_files {
+                place(f, &b.name, "Loose files".into(), None);
+            }
+        }
+        for f in &tree.loose_files {
+            place(f, "Drive root", "Loose files".into(), None);
+        }
+    }
+    s.color_hits = found.into_iter().flatten().collect();
+    s.colors_dirty = false;
+    if std::env::var_os("DV_TIMING").is_some() {
+        eprintln!(
+            "dv: color query {} hits in {} ms",
+            s.color_hits.len(),
+            t0.elapsed().as_millis()
+        );
+    }
+    if s.view == View::Colors {
+        request_color_tiles(s);
+    }
+}
+
+/// Demand tiles for the first shown color results (at most `COLOR_THUMBS`) and the tray's
+/// items, per drive.
+fn request_color_tiles(s: &mut State) {
+    let n = s.color_shown.min(COLOR_THUMBS);
+    let mut per: Vec<(u32, Vec<FileEntry>)> = Vec::new();
+    for r in s.color_hits.iter().take(n) {
+        match per.iter_mut().find(|(serial, _)| *serial == r.hit.serial) {
+            Some((_, v)) => v.push(r.file.clone()),
+            None => per.push((r.hit.serial, vec![r.file.clone()])),
+        }
+    }
+    for (serial, files) in per {
+        if let Some(root) = drive_root(s, serial) {
+            request_tiles(s, serial, &root, &files);
+        }
+    }
+}
+
+/// Sets the search color (OKLab) and searches again. The hex field follows unless `from_hex`
+/// (the field is the source, so its text and caret stay as typed).
+pub fn set_query_color(s: &mut State, lab: [f32; 3], from_hex: bool) {
+    s.color_query.lab = lab;
+    if !from_hex {
+        let hex = colors::hex_of(dv_preview::color::oklab_to_srgb(lab));
+        s.color_hex = TextEdit::new(hex.clone());
+        s.color_hex_seen = hex;
+    }
+    s.color_shown = COLOR_PAGE;
+    run_color_query(s);
+}
+
+/// The hex field's text as a color: searches when it parses to a new color. True when it did.
+pub fn apply_hex(s: &mut State) -> bool {
+    s.color_hex_seen = s.color_hex.text.clone();
+    match colors::lab_of_hex(&s.color_hex.text) {
+        Some(lab) if lab != s.color_query.lab => {
+            set_query_color(s, lab, true);
+            true
+        }
+        _ => false,
+    }
+}
+
+/// Tolerance segment `n` (1..=10) pressed: tolerance `n * 0.04`, then search again.
+pub fn set_tolerance(s: &mut State, n: u32) {
+    s.color_query.tolerance = n.clamp(1, 10) as f32 * 0.04;
+    run_color_query(s);
+}
+
+/// The tolerance segment the current tolerance lights up to, 1..=10.
+pub fn tolerance_level(q: &ColorQuery) -> u32 {
+    (q.tolerance / 0.04).round().clamp(1.0, 10.0) as u32
+}
+
+/// "Main color" (`true`) or "Any shade" (`false`), then search again.
+pub fn set_main_only(s: &mut State, main_only: bool) {
+    s.color_query.main_only = main_only;
+    run_color_query(s);
+}
+
+/// "Show all": every result, and tiles for the first `COLOR_THUMBS`.
+pub fn show_all_colors(s: &mut State) {
+    s.color_shown = COLOR_LIMIT;
+    if s.view == View::Colors {
+        request_color_tiles(s);
+    }
+}
+
+/// Adds the file to the collage or takes it out; true when it is in afterwards.
+pub fn toggle_collage(s: &mut State, serial: u32, rel_path: &Path, size: u64) -> bool {
+    s.collage.toggle(serial, rel_path, size)
+}
+
+/// Newline-joined absolute paths of the collage's files on connected drives, for Copy paths.
+pub fn collage_paths_text(s: &State) -> String {
+    s.collage
+        .absolute_paths(s)
+        .iter()
+        .map(|p| p.display().to_string())
+        .collect::<Vec<_>>()
+        .join("\r\n")
+}
+
+/// Hands `paths` to the drag thread, unless a drag runs already or there is nothing to drag.
+/// Must run on the UI thread (a handler). The outcome comes back through the drag channel,
+/// which `drain` reads into `last_drag`. True when a drag started.
+pub fn start_drag(s: &mut State, paths: Vec<PathBuf>) -> bool {
+    if s.drag_active || paths.is_empty() {
+        return false;
+    }
+    if s.drag_tx.is_none() {
+        let (tx, rx) = mpsc::channel::<DragOutcome>();
+        s.drag_tx = Some(tx);
+        s.drag_rx = Some(rx);
+    }
+    let Some(tx) = s.drag_tx.clone() else {
+        return false;
+    };
+    s.drag_active = true;
+    #[cfg(test)]
+    {
+        let _ = tx;
+        s.drags_started.push(paths);
+    }
+    #[cfg(not(test))]
+    {
+        let wake = s.wake.clone();
+        dv_dragout::drag_files(paths, move |outcome| {
+            if tx.send(outcome).is_ok()
+                && let Some(w) = wake
+            {
+                (*w)();
+            }
+        });
+    }
+    true
+}
+
+/// One `on_drag` phase of a drag handle: a press arms it, and the first move past
+/// `DRAG_THRESHOLD` starts one drag of `paths(s)` for that press. Returns true when it started.
+pub fn drag_phase(
+    s: &mut State,
+    phase: rune::Phase,
+    dx: f32,
+    dy: f32,
+    paths: impl FnOnce(&State) -> Vec<PathBuf>,
+) -> bool {
+    match phase {
+        rune::Phase::Down => {
+            s.drag_pressed = false;
+            false
+        }
+        rune::Phase::Move => {
+            if s.drag_pressed || (dx * dx + dy * dy).sqrt() <= DRAG_THRESHOLD {
+                return false;
+            }
+            s.drag_pressed = true;
+            let p = paths(s);
+            start_drag(s, p)
+        }
+        rune::Phase::Up => {
+            s.drag_pressed = false;
+            false
+        }
+    }
+}
+
+/// The single file a tile drags: its absolute path when its drive is connected.
+pub fn file_drag_paths(s: &State, serial: u32, rel_path: &Path) -> Vec<PathBuf> {
+    live_path(s, serial, rel_path).into_iter().collect()
+}
+
+/// A drag's outcome: stored in `last_drag`, the drag slot freed; a `Copied` one makes `poll`
+/// show "Copied" on the tray. True (the tray may change).
+pub fn apply_drag(s: &mut State, outcome: DragOutcome) -> bool {
+    if let DragOutcome::Failed(why) = &outcome {
+        eprintln!("dv: drag-out failed: {why}");
+    }
+    s.drag_fresh = outcome == DragOutcome::Copied;
+    s.last_drag = Some(outcome);
+    s.drag_active = false;
+    true
+}
+
+impl State {
+    /// The tray says "Copied" (for `COPIED_FLASH` seconds after a drop).
+    pub fn show_copied(&self) -> bool {
+        self.copied_until.is_some()
+    }
+}
+
 /// The drive the Storage nav opens: the first connected drive, else the first drive at all.
 pub fn storage_serial(s: &State) -> Option<u32> {
     s.drives
@@ -1597,6 +1903,16 @@ fn protected_keys(s: &State) -> HashSet<(u32, PathBuf)> {
     if s.view == View::Starred {
         keep.extend(s.visible_starred().map(|e| (e.serial, e.rel_path.clone())));
     }
+    if s.view == View::Colors {
+        keep.extend(
+            s.color_hits
+                .iter()
+                .take(s.color_shown.min(COLOR_THUMBS))
+                .map(|r| (r.hit.serial, r.file.rel_path.clone())),
+        );
+    }
+    // The tray's thumbnails.
+    keep.extend(s.collage.items().iter().cloned());
     keep
 }
 
@@ -1630,10 +1946,55 @@ fn evict_demand(s: &mut State) {
 /// Before every frame. Drains every waiting message, then starts any hashing that was waiting
 /// for the previews and, when due, a palette run (`now` is seconds since start); true when
 /// visible state changed.
-pub fn poll(s: &mut State, now: f64, _tx: &mut Tx) -> bool {
-    let changed = drain(s);
+pub fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
+    let mut changed = drain(s);
     maybe_palette(s, now);
+    changed |= poll_colors(s, now, tx);
+    changed |= poll_copied(s, now, tx);
     start_waiting_hashing(s) | changed
+}
+
+/// The Colors screen's share of `poll`: a hex field whose text changed searches when it parses
+/// to a new color, and while the screen shows, an index that changed is searched again at most
+/// once a second (a wake is asked for the rest of the second). True when results changed.
+fn poll_colors(s: &mut State, now: f64, tx: &mut Tx) -> bool {
+    if s.view != View::Colors {
+        return false;
+    }
+    if s.color_hex.text != s.color_hex_seen && apply_hex(s) {
+        s.color_query_at = Some(now);
+        return true;
+    }
+    if !s.colors_dirty {
+        return false;
+    }
+    if let Some(at) = s.color_query_at
+        && now - at < 1.0
+    {
+        tx.wake_after(Duration::from_secs_f64(1.0 - (now - at)));
+        return false;
+    }
+    let before = s.color_hits.clone();
+    run_color_query(s);
+    s.color_query_at = Some(now);
+    s.color_hits != before
+}
+
+/// Stamps the "Copied" flash when a drop arrived and ends it after `COPIED_FLASH` seconds.
+fn poll_copied(s: &mut State, now: f64, tx: &mut Tx) -> bool {
+    if s.drag_fresh {
+        s.drag_fresh = false;
+        s.copied_until = Some(now + COPIED_FLASH);
+        tx.wake_after(Duration::from_secs_f64(COPIED_FLASH));
+        return true;
+    }
+    match s.copied_until {
+        Some(t) if now >= t => {
+            s.copied_until = None;
+            true
+        }
+        _ => false,
+    }
 }
 
 fn drain(s: &mut State) -> bool {
@@ -1681,9 +2042,16 @@ fn drain(s: &mut State) -> bool {
         }
     }
     if let Some(palette) = s.palette_rx.as_ref().and_then(|r| r.try_iter().last()) {
-        // Nothing shows the palette until the Colors view exists: not a visible change.
+        // The palette shows only on the Colors screen.
+        changed |= s.view == View::Colors && s.palette != palette;
         s.palette = palette;
         s.palette_running = false;
+    }
+    if let Some(drx) = s.drag_rx.as_ref() {
+        let pending: Vec<DragOutcome> = drx.try_iter().collect();
+        for o in pending {
+            changed |= apply_drag(s, o);
+        }
     }
     changed
 }
@@ -1931,6 +2299,111 @@ pub fn fixture(s: &mut State) {
         status: ScanStatus::Done,
         scan_gen: 0,
     }];
+}
+
+/// A synthetic color index over the fixture's files (call `fixture` first): twelve photos
+/// across several hues, each with a dark shadow slot, and the palette computed from them.
+pub fn fixture_colors(s: &mut State) {
+    use dv_preview::color::srgb_to_oklab;
+    use dv_preview::{ColorSlot, SLOTS};
+    let slot = |rgb: [u8; 3], weight: f32| {
+        let [l, a, b] = srgb_to_oklab(rgb[0], rgb[1], rgb[2]);
+        ColorSlot { l, a, b, weight }
+    };
+    // (file, main color, second color, third color)
+    type Row = (&'static str, [u8; 3], [u8; 3], [u8; 3]);
+    let rows: [Row; 12] = [
+        (
+            "Client Work\\2026.10.10 Marina Wedding\\2026.10.10 Marina Wedding-1.jpg",
+            [214, 128, 48],
+            [240, 214, 170],
+            [92, 64, 40],
+        ),
+        (
+            "Client Work\\2026.10.10 Marina Wedding\\2026.10.10 Marina Wedding-2.jpg",
+            [222, 140, 60],
+            [250, 236, 214],
+            [120, 80, 50],
+        ),
+        (
+            "Client Work\\2026.10.18 Julian Party\\2026.10.18 Julian Party-1.jpg",
+            [200, 110, 40],
+            [60, 40, 90],
+            [230, 190, 120],
+        ),
+        (
+            "Client Work\\2026.10.18 Julian Party\\2026.10.18 Julian Party-2.jpg",
+            [180, 40, 50],
+            [214, 128, 48],
+            [40, 30, 60],
+        ),
+        (
+            "Client Work\\2026.10.16 Julian Photoshoot\\2026.10.16 Julian Photoshoot-1.jpg",
+            [228, 160, 80],
+            [200, 196, 190],
+            [70, 60, 55],
+        ),
+        (
+            "Client Work\\2026.10.16 Julian Photoshoot\\2026.10.16 Julian Photoshoot-2.jpg",
+            [40, 90, 160],
+            [210, 220, 235],
+            [20, 40, 80],
+        ),
+        (
+            "Client Work\\2026.10.29 Club Mixer\\2026.10.29 Club Mixer-1.jpg",
+            [30, 120, 110],
+            [200, 230, 220],
+            [214, 128, 48],
+        ),
+        (
+            "Client Work\\2026.10.29 Club Mixer\\2026.10.29 Club Mixer-2.jpg",
+            [60, 130, 60],
+            [170, 200, 120],
+            [30, 50, 30],
+        ),
+        (
+            "Client Work\\MetroPowerlifting\\MetroPowerlifting-1.jpg",
+            [120, 40, 140],
+            [230, 200, 80],
+            [40, 20, 50],
+        ),
+        (
+            "Gym\\2026.10.31 H-TOWN SHOWDOWN\\2026.10.31 H-TOWN SHOWDOWN-1.jpg",
+            [190, 60, 40],
+            [230, 150, 70],
+            [50, 40, 40],
+        ),
+        (
+            "Gym\\2026.10.31 H-TOWN SHOWDOWN\\2026.10.31 H-TOWN SHOWDOWN-2.jpg",
+            [230, 200, 60],
+            [120, 120, 120],
+            [60, 60, 60],
+        ),
+        (
+            "Gym\\Gym Edit Footage\\Gym Edit Footage-1.jpg",
+            [200, 100, 150],
+            [235, 225, 230],
+            [70, 50, 60],
+        ),
+    ];
+    let serial = s.drives.first().map_or(0xF00D_CAFE, |d| d.drive.serial);
+    for (rel, main, second, third) in rows {
+        // Four clusters and an empty fifth slot (a picture with few distinct colors).
+        let slots: [ColorSlot; SLOTS] = [
+            slot(main, 0.5),
+            slot(second, 0.25),
+            slot(third, 0.13),
+            slot([30, 26, 24], 0.12),
+            ColorSlot {
+                l: 0.0,
+                a: 0.0,
+                b: 0.0,
+                weight: 0.0,
+            },
+        ];
+        s.color_index.insert(serial, PathBuf::from(rel), slots);
+    }
+    s.palette = colors::palette(&s.color_index, colors::PALETTE_K);
 }
 
 #[cfg(test)]
@@ -3488,6 +3961,7 @@ mod tests {
             View::Library => "library",
             View::Project { .. } => "project",
             View::Starred => "starred",
+            View::Colors => "colors",
             View::Storage { .. } => "storage",
         }
     }
@@ -3856,5 +4330,97 @@ mod tests {
         start_hashing(&mut s, FX);
         assert!(!s.hashing.contains_key(&FX));
         assert_eq!(s.storage[&FX].candidates_pending, 0);
+    }
+
+    const MARINA: &str = "Client Work\\2026.10.10 Marina Wedding\\2026.10.10 Marina Wedding-1.jpg";
+
+    #[test]
+    fn one_drag_per_press_after_six_points_and_none_while_one_runs() {
+        use rune::Phase;
+        let mut s = State::default();
+        fixture(&mut s);
+        let paths = |s: &State| file_drag_paths(s, FX, Path::new(MARINA));
+        assert!(!drag_phase(&mut s, Phase::Down, 0.0, 0.0, paths));
+        assert!(!drag_phase(&mut s, Phase::Move, 3.0, 4.0, paths), "5 pt");
+        assert!(drag_phase(&mut s, Phase::Move, 6.0, 1.0, paths));
+        assert!(
+            !drag_phase(&mut s, Phase::Move, 40.0, 1.0, paths),
+            "same press"
+        );
+        assert!(!drag_phase(&mut s, Phase::Up, 40.0, 1.0, paths));
+        assert_eq!(s.drags_started, [vec![PathBuf::from("F:\\").join(MARINA)]]);
+        assert!(s.drag_active);
+        // A new press while the drag runs starts nothing.
+        drag_phase(&mut s, Phase::Down, 0.0, 0.0, paths);
+        assert!(!drag_phase(&mut s, Phase::Move, 20.0, 0.0, paths));
+        assert_eq!(s.drags_started.len(), 1);
+        // The outcome arrives through the channel; drain frees the slot.
+        s.drag_tx
+            .as_ref()
+            .unwrap()
+            .send(DragOutcome::Cancelled)
+            .unwrap();
+        assert!(drain(&mut s));
+        assert_eq!(s.last_drag, Some(DragOutcome::Cancelled));
+        assert!(!s.drag_active);
+        assert!(!s.show_copied());
+        // A disconnected drive's file drags nothing.
+        s.drives[0].status = ScanStatus::Disconnected;
+        drag_phase(&mut s, Phase::Down, 0.0, 0.0, paths);
+        assert!(!drag_phase(&mut s, Phase::Move, 20.0, 0.0, paths));
+        assert!(!start_drag(&mut s, Vec::new()));
+        assert_eq!(s.drags_started.len(), 1);
+        assert!(!s.drag_active);
+    }
+
+    #[test]
+    fn a_copied_drop_shows_copied_for_two_seconds() {
+        let mut s = State::default();
+        fixture(&mut s);
+        let mut tx = Tx::default();
+        assert!(apply_drag(&mut s, DragOutcome::Copied));
+        assert!(poll(&mut s, 10.0, &mut tx));
+        assert!(s.show_copied());
+        assert!(!poll(&mut s, 11.5, &mut tx));
+        assert!(s.show_copied());
+        assert!(poll(&mut s, 12.0, &mut tx));
+        assert!(!s.show_copied());
+    }
+
+    #[test]
+    fn colors_refresh_at_most_once_a_second_while_the_screen_shows() {
+        let mut s = State::default();
+        fixture(&mut s);
+        fixture_colors(&mut s);
+        let mut tx = Tx::default();
+        // Not on the Colors screen: a dirty index waits.
+        s.colors_dirty = true;
+        assert!(!poll(&mut s, 0.0, &mut tx));
+        assert!(s.color_hits.is_empty());
+        open_colors(&mut s);
+        assert!(!s.colors_dirty);
+        let first = s.color_hits.len();
+        assert!(first > 0);
+        assert!(!poll(&mut s, 1.0, &mut tx), "nothing changed");
+        // A new orange file lands: searched again, but not twice within a second.
+        let slots = *s
+            .color_index
+            .get(FX, Path::new(MARINA))
+            .expect("synthetic entry");
+        let rel =
+            PathBuf::from("Client Work\\2026.10.18 Julian Party\\2026.10.18 Julian Party-3.jpg");
+        s.color_index.insert(FX, rel.clone(), slots);
+        s.colors_dirty = true;
+        assert!(poll(&mut s, 2.5, &mut tx));
+        assert_eq!(s.color_hits.len(), first + 1);
+        assert!(s.color_hits.iter().any(|r| r.file.rel_path == rel));
+        s.colors_dirty = true;
+        assert!(!poll(&mut s, 3.0, &mut tx));
+        assert!(s.colors_dirty, "waits for the second to pass");
+        assert!(
+            !poll(&mut s, 3.6, &mut tx),
+            "same results: no visible change"
+        );
+        assert!(!s.colors_dirty);
     }
 }

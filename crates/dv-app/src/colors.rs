@@ -97,6 +97,45 @@ impl ColorIndex {
     }
 }
 
+/// The color the Colors screen starts on, as `#rrggbb`: a warm orange.
+pub const DEFAULT_HEX: &str = "#D9822B";
+
+/// `#rrggbb` or `rrggbb` (either case, surrounding spaces ignored) to its three bytes; `None`
+/// for anything else.
+pub fn parse_hex(s: &str) -> Option<[u8; 3]> {
+    let s = s.trim();
+    let h = s.strip_prefix('#').unwrap_or(s);
+    if h.len() != 6 || !h.bytes().all(|c| c.is_ascii_hexdigit()) {
+        return None;
+    }
+    let ch = |i: usize| u8::from_str_radix(&h[i..i + 2], 16).ok();
+    Some([ch(0)?, ch(2)?, ch(4)?])
+}
+
+/// Three bytes as `#RRGGBB`.
+pub fn hex_of([r, g, b]: [u8; 3]) -> String {
+    format!("#{r:02X}{g:02X}{b:02X}")
+}
+
+/// `#rrggbb` to OKLab, `None` when it does not parse.
+pub fn lab_of_hex(s: &str) -> Option<[f32; 3]> {
+    parse_hex(s).map(|[r, g, b]| dv_preview::color::srgb_to_oklab(r, g, b))
+}
+
+/// One color search result resolved against its drive tree: the file, where it sits and its
+/// five colors (for the tile's color bar).
+#[derive(Clone, Debug, PartialEq)]
+pub struct ColorResult {
+    pub hit: Hit,
+    pub file: dv_scan::FileEntry,
+    pub bucket: String,
+    /// The project's display name, or "Loose files" for a file outside any project.
+    pub project: String,
+    /// The project's path relative to the drive root; `None` for a loose file.
+    pub project_rel: Option<PathBuf>,
+    pub slots: [ColorSlot; SLOTS],
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ColorQuery {
     /// OKLab `[l, a, b]`.
@@ -115,6 +154,13 @@ impl ColorQuery {
             tolerance: DEFAULT_TOLERANCE,
             main_only: false,
         }
+    }
+}
+
+impl Default for ColorQuery {
+    /// `DEFAULT_HEX` at the default tolerance, any shade.
+    fn default() -> ColorQuery {
+        ColorQuery::new(lab_of_hex(DEFAULT_HEX).unwrap_or([0.7, 0.07, 0.12]))
     }
 }
 

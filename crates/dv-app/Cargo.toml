@@ -18,12 +18,12 @@ dv-drives = { path = "../dv-drives" }
 dv-preview = { path = "../dv-preview" }
 dv-cache = { path = "../dv-cache" }
 dv-dupes = { path = "../dv-dupes" }
+dv-dragout = { path = "../dv-dragout" }
 blake3 = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }
 image = { workspace = true }
-dv-dragout = { path = "../dv-dragout" }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Time"] }
