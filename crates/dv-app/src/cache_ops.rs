@@ -1,25 +1,44 @@
 //! The cache writer: one thread that owns one cache connection and does every star read and
 //! write, so SQLite never runs on the UI thread.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Once;
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 use dv_cache::{Cache, ColorRow};
 use dv_scan::Wake;
 
+use crate::logging;
+use crate::settings::Settings;
+
+/// How long the cache thread keeps retrying a locked database before giving up on stars.
+const OPEN_RETRY: Duration = Duration::from_secs(5);
+/// Quiet time after the last `SetStar` before `stars.json` is written.
+const EXPORT_DEBOUNCE: Duration = Duration::from_secs(1);
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CacheCmd {
+    /// Reads the stored settings; the reply is a `SettingsMsg::Loaded`.
+    LoadSettings,
+    SaveSettings(Settings),
+    /// Writes `stars.json` now (a `SetStar` schedules the same write 1 s after the last one).
+    ExportStars,
     SetStar {
         serial: u32,
         rel_path: PathBuf,
         on: bool,
     },
     /// `seq` comes back in the reply, so the state can drop a reply a newer load supersedes.
-    LoadStars { serial: u32, seq: u64 },
+    LoadStars {
+        serial: u32,
+        seq: u64,
+    },
     /// Every cached color row of one drive; the reply is a `ColorsMsg::Loaded`.
-    LoadColors { serial: u32 },
+    LoadColors {
+        serial: u32,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -40,10 +59,16 @@ pub enum ColorsMsg {
     Loaded { serial: u32, rows: Vec<ColorRow> },
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SettingsMsg {
+    Loaded(Settings),
+}
+
 /// Where the cache thread sends its replies.
 pub struct Replies {
     pub stars: Sender<StarsMsg>,
     pub colors: Sender<ColorsMsg>,
+    pub settings: Sender<SettingsMsg>,
 }
 
 pub struct CacheOps {
@@ -96,33 +121,99 @@ static READ_FAILED: Once = Once::new();
 static COLORS_FAILED: Once = Once::new();
 
 fn run(cache_dir: PathBuf, rx: Receiver<CacheCmd>, tx: Replies, wake: Wake) {
-    let mut cache = match Cache::open(&cache_dir) {
+    // The preview pipeline's and the hasher's starter threads open the cache at the same moment
+    // (first open creates the schema, switches to WAL and migrates), and a concurrent open can
+    // fail with "database is locked" even with the busy timeout. Retry rather than lose stars
+    // for the whole session.
+    let mut cache = match Cache::open_retrying(&cache_dir, OPEN_RETRY) {
         Ok(c) => Some(c),
         Err(e) => {
             OPEN_FAILED.call_once(|| {
-                eprintln!("dv: star cache unavailable ({e}); stars will not be saved");
+                logging::log(format!(
+                    "dv: star cache unavailable ({e}); stars will not be saved"
+                ));
             });
             None
         }
     };
-    for cmd in rx {
+    let mut export_due: Option<Instant> = None;
+    loop {
+        let cmd = match export_due {
+            Some(due) => match rx.recv_timeout(due.saturating_duration_since(Instant::now())) {
+                Ok(cmd) => Some(cmd),
+                Err(RecvTimeoutError::Timeout) => None,
+                Err(RecvTimeoutError::Disconnected) => {
+                    // Shutting down: write the star file the last star change is waiting on.
+                    export_stars(cache.as_ref(), &cache_dir);
+                    return;
+                }
+            },
+            None => match rx.recv() {
+                Ok(cmd) => Some(cmd),
+                Err(_) => return,
+            },
+        };
+        if let Some(due) = export_due
+            && cmd.is_none()
+            && Instant::now() >= due
+        {
+            export_stars(cache.as_ref(), &cache_dir);
+            export_due = None;
+        }
+        let Some(cmd) = cmd else { continue };
         match cmd {
+            CacheCmd::LoadSettings => {
+                let settings = cache.as_ref().map_or_else(Settings::default, |c| {
+                    let pairs: Vec<(&'static str, Option<String>)> = Settings::default()
+                        .to_pairs()
+                        .into_iter()
+                        .map(|(k, _)| (k, c.setting_get(k)))
+                        .collect();
+                    Settings::from_pairs(
+                        pairs
+                            .iter()
+                            .filter_map(|(k, v)| v.as_deref().map(|v| (*k, v))),
+                    )
+                });
+                if tx.settings.send(SettingsMsg::Loaded(settings)).is_err() {
+                    return;
+                }
+                (*wake)();
+            }
+            CacheCmd::SaveSettings(settings) => {
+                if let Some(c) = cache.as_mut() {
+                    for (k, v) in settings.to_pairs() {
+                        if let Err(e) = c.setting_set(k, &v) {
+                            logging::log(format!("dv: could not save setting {k}: {e}"));
+                            break;
+                        }
+                    }
+                }
+            }
+            CacheCmd::ExportStars => {
+                export_stars(cache.as_ref(), &cache_dir);
+                export_due = None;
+            }
             CacheCmd::SetStar {
                 serial,
                 rel_path,
                 on,
             } => {
-                if let Some(c) = cache.as_mut()
-                    && let Err(e) = c.set_star(serial, &rel_path, on)
-                {
-                    WRITE_FAILED.call_once(|| eprintln!("dv: could not save a star: {e}"));
+                if let Some(c) = cache.as_mut() {
+                    match c.set_star(serial, &rel_path, on) {
+                        Ok(()) => export_due = Some(Instant::now() + EXPORT_DEBOUNCE),
+                        Err(e) => WRITE_FAILED.call_once(|| {
+                            logging::log(format!("dv: could not save a star: {e}"));
+                        }),
+                    }
                 }
             }
             CacheCmd::LoadStars { serial, seq } => {
                 let stars = match cache.as_ref().map(|c| c.stars_for(serial)) {
                     Some(Ok(stars)) => stars,
                     Some(Err(e)) => {
-                        READ_FAILED.call_once(|| eprintln!("dv: could not load stars: {e}"));
+                        READ_FAILED
+                            .call_once(|| logging::log(format!("dv: could not load stars: {e}")));
                         Vec::new()
                     }
                     None => Vec::new(),
@@ -140,7 +231,8 @@ fn run(cache_dir: PathBuf, rx: Receiver<CacheCmd>, tx: Replies, wake: Wake) {
                 let rows = match cache.as_ref().map(|c| c.colors_for_drive(serial)) {
                     Some(Ok(rows)) => rows,
                     Some(Err(e)) => {
-                        COLORS_FAILED.call_once(|| eprintln!("dv: could not load colors: {e}"));
+                        COLORS_FAILED
+                            .call_once(|| logging::log(format!("dv: could not load colors: {e}")));
                         Vec::new()
                     }
                     None => Vec::new(),
@@ -154,12 +246,227 @@ fn run(cache_dir: PathBuf, rx: Receiver<CacheCmd>, tx: Replies, wake: Wake) {
     }
 }
 
+/// `[{ "serial": N, "path": "..." }, ...]`, pretty, with JSON string escaping (paths hold
+/// backslashes).
+pub fn stars_json(stars: &[(u32, String)]) -> String {
+    if stars.is_empty() {
+        return "[]\n".to_string();
+    }
+    let mut out = String::from("[\n");
+    for (i, (serial, path)) in stars.iter().enumerate() {
+        out.push_str("  {\n");
+        out.push_str(&format!("    \"serial\": {serial},\n"));
+        out.push_str("    \"path\": \"");
+        for c in path.chars() {
+            match c {
+                '"' => out.push_str("\\\""),
+                '\\' => out.push_str("\\\\"),
+                '\n' => out.push_str("\\n"),
+                '\r' => out.push_str("\\r"),
+                '\t' => out.push_str("\\t"),
+                c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+                c => out.push(c),
+            }
+        }
+        out.push_str("\"\n  }");
+        out.push_str(if i + 1 < stars.len() { ",\n" } else { "\n" });
+    }
+    out.push_str("]\n");
+    out
+}
+
+/// Writes every star to `dir/stars.json`: a temp file in the same folder, then a rename, so a
+/// reader never sees half a file. `dir` is the cache directory, never a viewed drive.
+fn export_stars(cache: Option<&Cache>, dir: &Path) {
+    let Some(cache) = cache else { return };
+    let mut stars = match cache.all_stars() {
+        Ok(s) => s
+            .into_iter()
+            .map(|(serial, p)| (serial, p.to_string_lossy().into_owned()))
+            .collect::<Vec<_>>(),
+        Err(e) => {
+            logging::log(format!("dv: could not read stars for the export: {e}"));
+            return;
+        }
+    };
+    // Stable order whatever the stars' times: by drive, then path.
+    stars.sort_by_cached_key(|(serial, p)| (*serial, p.to_lowercase()));
+    let tmp = dir.join("stars.json.tmp");
+    let result = std::fs::write(&tmp, stars_json(&stars))
+        .and_then(|()| std::fs::rename(&tmp, dir.join("stars.json")));
+    if let Err(e) = result {
+        logging::log(format!("dv: could not write stars.json: {e}"));
+        let _ = std::fs::remove_file(&tmp);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use dv_preview::{ColorSlot, SLOTS};
     use std::sync::Arc;
-    use std::time::{Duration, Instant};
+
+    fn replies() -> (
+        Replies,
+        Receiver<StarsMsg>,
+        Receiver<ColorsMsg>,
+        Receiver<SettingsMsg>,
+    ) {
+        let (stars, srx) = mpsc::channel();
+        let (colors, crx) = mpsc::channel();
+        let (settings, trx) = mpsc::channel();
+        (
+            Replies {
+                stars,
+                colors,
+                settings,
+            },
+            srx,
+            crx,
+            trx,
+        )
+    }
+
+    fn wait_for(what: &str, mut ready: impl FnMut() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !ready() {
+            assert!(Instant::now() < deadline, "timed out waiting for {what}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    #[test]
+    fn stars_json_escapes_backslashes_and_quotes() {
+        assert_eq!(stars_json(&[]), "[]\n");
+        let json = stars_json(&[(1, r"A\B".into()), (2, "q\"x".into())]);
+        assert_eq!(
+            json,
+            "[\n  {\n    \"serial\": 1,\n    \"path\": \"A\\\\B\"\n  },\n  {\n    \"serial\": 2,\n    \"path\": \"q\\\"x\"\n  }\n]\n"
+        );
+    }
+
+    #[test]
+    fn settings_save_then_load_round_trips() {
+        let dir = tempfile::tempdir().unwrap();
+        let (r, _s, _c, trx) = replies();
+        let ops = CacheOps::start(dir.path().to_path_buf(), r, Arc::new(|| {}));
+        ops.send(CacheCmd::LoadSettings);
+        assert_eq!(
+            trx.recv_timeout(Duration::from_secs(10)).unwrap(),
+            SettingsMsg::Loaded(Settings::default())
+        );
+        let saved = Settings {
+            autostart: true,
+            keep_in_tray: false,
+            cache_cap_gb: 9,
+        };
+        ops.send(CacheCmd::SaveSettings(saved.clone()));
+        ops.send(CacheCmd::LoadSettings);
+        assert_eq!(
+            trx.recv_timeout(Duration::from_secs(10)).unwrap(),
+            SettingsMsg::Loaded(saved)
+        );
+        ops.shutdown();
+    }
+
+    #[test]
+    fn set_star_writes_stars_json_after_the_debounce() {
+        let dir = tempfile::tempdir().unwrap();
+        let (r, _s, _c, _t) = replies();
+        let ops = CacheOps::start(dir.path().to_path_buf(), r, Arc::new(|| {}));
+        let json = dir.path().join("stars.json");
+        ops.send(CacheCmd::SetStar {
+            serial: 7,
+            rel_path: PathBuf::from(r"Trip\Day\A.JPG"),
+            on: true,
+        });
+        ops.send(CacheCmd::SetStar {
+            serial: 3,
+            rel_path: PathBuf::from(r"Z\b.jpg"),
+            on: true,
+        });
+        assert!(!json.exists(), "the export waits out the debounce");
+        wait_for("stars.json", || json.is_file());
+        assert_eq!(
+            std::fs::read_to_string(&json).unwrap(),
+            stars_json(&[(3, r"Z\b.jpg".into()), (7, r"Trip\Day\A.JPG".into())])
+        );
+        assert!(!dir.path().join("stars.json.tmp").exists());
+        // Unstarring everything rewrites it as an empty list.
+        for (serial, p) in [(7, r"Trip\Day\A.JPG"), (3, r"Z\b.jpg")] {
+            ops.send(CacheCmd::SetStar {
+                serial,
+                rel_path: PathBuf::from(p),
+                on: false,
+            });
+        }
+        wait_for("empty stars.json", || {
+            std::fs::read_to_string(&json).is_ok_and(|t| t == "[]\n")
+        });
+        ops.shutdown();
+    }
+
+    #[test]
+    fn shutdown_flushes_a_pending_export_and_export_stars_writes_at_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let (r, _s, _c, _t) = replies();
+        let ops = CacheOps::start(dir.path().to_path_buf(), r, Arc::new(|| {}));
+        ops.send(CacheCmd::SetStar {
+            serial: 1,
+            rel_path: PathBuf::from("a.jpg"),
+            on: true,
+        });
+        ops.send(CacheCmd::ExportStars);
+        wait_for("immediate export", || {
+            dir.path().join("stars.json").is_file()
+        });
+        ops.send(CacheCmd::SetStar {
+            serial: 1,
+            rel_path: PathBuf::from("b.jpg"),
+            on: true,
+        });
+        ops.shutdown();
+        let text = std::fs::read_to_string(dir.path().join("stars.json")).unwrap();
+        assert!(text.contains("a.jpg") && text.contains("b.jpg"));
+    }
+
+    #[test]
+    fn stars_still_load_when_other_connections_open_the_cache_at_the_same_time() {
+        for round in 0..5 {
+            let dir = tempfile::tempdir().unwrap();
+            let rel = PathBuf::from(format!(r"Trip\{round}.JPG"));
+            // Seed one star so the first open is not the racing one, then drop the database
+            // files' WAL state by using a fresh dir per round for the race below.
+            let (r, srx, _c, _t) = replies();
+            let racers: Vec<_> = (0..4)
+                .map(|_| {
+                    let d = dir.path().to_path_buf();
+                    std::thread::spawn(move || {
+                        drop(Cache::open(&d));
+                    })
+                })
+                .collect();
+            let ops = CacheOps::start(dir.path().to_path_buf(), r, Arc::new(|| {}));
+            ops.send(CacheCmd::SetStar {
+                serial: 7,
+                rel_path: rel.clone(),
+                on: true,
+            });
+            ops.send(CacheCmd::LoadStars { serial: 7, seq: 1 });
+            for h in racers {
+                h.join().unwrap();
+            }
+            assert_eq!(
+                recv(&srx),
+                StarsMsg::Loaded {
+                    serial: 7,
+                    seq: 1,
+                    stars: vec![rel]
+                }
+            );
+            ops.shutdown();
+        }
+    }
 
     fn recv(rx: &Receiver<StarsMsg>) -> StarsMsg {
         let deadline = Instant::now() + Duration::from_secs(10);
@@ -181,6 +488,7 @@ mod tests {
             Replies {
                 stars: tx,
                 colors: ctx,
+                settings: mpsc::channel().0,
             },
             Arc::new(|| {}),
         );
@@ -246,6 +554,7 @@ mod tests {
             Replies {
                 stars: tx,
                 colors: ctx,
+                settings: mpsc::channel().0,
             },
             Arc::new(|| {}),
         );

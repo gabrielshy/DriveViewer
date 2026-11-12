@@ -13,12 +13,14 @@ use dv_scan::{
 };
 use rune::{Image, ImageCache, TextEdit, Tx, Waker};
 
-use crate::cache_ops::{CacheCmd, CacheOps, ColorsMsg, Replies, StarsMsg};
+use crate::cache_ops::{CacheCmd, CacheOps, ColorsMsg, Replies, SettingsMsg, StarsMsg};
 use crate::collage::{Collage, live_path};
 use crate::colors::{self, ColorIndex, ColorQuery, ColorResult};
 use crate::info::{self, InfoMsg};
+use crate::logging;
 use crate::previews::{Pipeline, PreviewJob, PreviewMsg, Tier};
 use crate::project::{ProjectModel, View, carry_shown, group_files, shot_range, show_more};
+use crate::settings::Settings;
 use crate::storage::{HashRun, HkKind, Recorded, StorageModel, settle};
 
 /// Hashing threads for duplicate candidates; separate from the preview workers. Two, so the
@@ -145,6 +147,11 @@ pub struct State {
     rx: Option<Receiver<(u32, u32, ScanMsg)>>,
     prx: Option<Receiver<PreviewMsg>>,
     srx: Option<Receiver<StarsMsg>>,
+    /// Persisted settings: defaults until the cache thread's `SettingsMsg::Loaded` arrives.
+    pub settings: Settings,
+    /// A `set_setting` ran: a late `Loaded` must not overwrite the user's change.
+    settings_touched: bool,
+    settings_rx: Option<Receiver<SettingsMsg>>,
     /// The cache-writer thread: every star read and write goes through it.
     cache_ops: Option<CacheOps>,
     drx: Option<Receiver<DriveEvent>>,
@@ -275,7 +282,7 @@ pub fn cache_dir() -> PathBuf {
         return PathBuf::from(dir);
     }
     Cache::default_dir().unwrap_or_else(|| {
-        eprintln!("dv: no local data directory; previews will not be cached");
+        logging::log("dv: no local data directory; previews will not be cached");
         std::env::temp_dir().join("DriveViewer")
     })
 }
@@ -287,6 +294,7 @@ pub fn setup(s: &mut State, wake: Waker) {
     let (ptx, prx) = mpsc::channel::<PreviewMsg>();
     s.prx = Some(prx);
     let cache_dir = cache_dir();
+    logging::init(&cache_dir);
     s.pipeline = Some(Pipeline::start(
         cache_dir.clone(),
         preview_workers(),
@@ -312,14 +320,18 @@ pub fn setup(s: &mut State, wake: Waker) {
     let (drag_tx, drag_rx) = mpsc::channel::<DragOutcome>();
     s.drag_tx = Some(drag_tx);
     s.drag_rx = Some(drag_rx);
+    let (setx, setrx) = mpsc::channel::<SettingsMsg>();
+    s.settings_rx = Some(setrx);
     s.cache_ops = Some(CacheOps::start(
         cache_dir,
         Replies {
             stars: stx,
             colors: ctx,
+            settings: setx,
         },
         wake.clone(),
     ));
+    send_cache(s, CacheCmd::LoadSettings);
     let (itx, irx) = mpsc::channel::<InfoMsg>();
     s.itx = Some(itx);
     s.irx = Some(irx);
@@ -386,10 +398,12 @@ fn start_scan(s: &mut State, serial: u32, root: PathBuf) {
             if let Err(e) = relay
                 && let Some(v) = s.drives.iter_mut().find(|d| d.drive.serial == serial)
             {
+                logging::log(format!("dv: could not start scan relay for {letter}: {e}"));
                 v.status = ScanStatus::Failed(format!("could not start scan relay: {e}"));
             }
         }
         Err(e) => {
+            logging::log(format!("dv: could not start scan of {letter}: {e}"));
             if let Some(v) = s.drives.iter_mut().find(|d| d.drive.serial == serial) {
                 v.status = ScanStatus::Failed(format!("could not start scan: {e}"));
             }
@@ -769,6 +783,46 @@ fn load_stars(s: &mut State, serial: u32) {
     let seq = *seq;
     s.stars_inflight.insert(serial, seq);
     send_cache(s, CacheCmd::LoadStars { serial, seq });
+}
+
+/// One setting the user changed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SettingChange {
+    Autostart(bool),
+    KeepInTray(bool),
+    CacheCapGb(u32),
+}
+
+/// Applies a settings change to the state and sends `SaveSettings` to the cache thread.
+/// Turning Start with Windows on or off also writes or deletes the Run value, on a short-lived
+/// thread so the registry never runs on the UI thread. True when something changed.
+pub fn set_setting(s: &mut State, change: SettingChange) -> bool {
+    let before = s.settings.clone();
+    match change {
+        SettingChange::Autostart(on) => s.settings.autostart = on,
+        SettingChange::KeepInTray(on) => s.settings.keep_in_tray = on,
+        SettingChange::CacheCapGb(gb) => s.settings.cache_cap_gb = gb,
+    }
+    s.settings_touched = true;
+    if s.settings == before {
+        return false;
+    }
+    send_cache(s, CacheCmd::SaveSettings(s.settings.clone()));
+    // Tests never touch the real Run value.
+    #[cfg(not(test))]
+    if let SettingChange::Autostart(on) = change {
+        let spawned = std::thread::Builder::new()
+            .name("dv-autostart".into())
+            .spawn(move || {
+                if let Err(e) = crate::settings::set_autostart(on) {
+                    logging::log(format!("dv: could not update Start with Windows: {e}"));
+                }
+            });
+        if let Err(e) = spawned {
+            logging::log(format!("dv: could not start the autostart thread: {e}"));
+        }
+    }
+    true
 }
 
 /// After a scan's `Done`: the drive's old color entries go (files may have changed or gone)
@@ -1270,7 +1324,7 @@ fn spawn_info(s: &State, serial: u32, root: PathBuf, rel: PathBuf, samples: info
     if let (Some(tx), Some(wake)) = (s.itx.clone(), s.wake.clone())
         && let Err(e) = info::spawn(serial, root, rel, samples, tx, wake)
     {
-        eprintln!("dv: could not start the project info worker: {e}");
+        logging::log(format!("dv: could not start the project info worker: {e}"));
     }
 }
 
@@ -1559,7 +1613,7 @@ pub fn file_drag_paths(s: &State, serial: u32, rel_path: &Path) -> Vec<PathBuf> 
 /// makes `poll` show its note on the tray for `DRAG_NOTE_SECS`. True (the tray may change).
 pub fn apply_drag(s: &mut State, outcome: DragOutcome) -> bool {
     if let DragOutcome::Failed(why) = &outcome {
-        eprintln!("dv: drag-out failed: {why}");
+        logging::log(format!("dv: drag-out failed: {why}"));
     }
     s.drag_fresh = outcome != DragOutcome::Cancelled;
     s.last_drag = Some(outcome);
@@ -2027,7 +2081,9 @@ fn poll_drag_watchdog(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         tx.wake_after(Duration::from_secs_f64(left));
         return false;
     }
-    eprintln!("dv: drag-out did not report back in {DRAG_WATCHDOG_SECS} s; freeing the drag slot");
+    logging::log(format!(
+        "dv: drag-out did not report back in {DRAG_WATCHDOG_SECS} s; freeing the drag slot"
+    ));
     apply_drag(s, DragOutcome::Failed(DRAG_STUCK.into()))
 }
 
@@ -2096,6 +2152,15 @@ fn drain(s: &mut State) -> bool {
         let pending: Vec<StarsMsg> = srx.try_iter().collect();
         for m in pending {
             changed |= apply_stars(s, m);
+        }
+    }
+    if let Some(rx) = s.settings_rx.as_ref() {
+        let pending: Vec<SettingsMsg> = rx.try_iter().collect();
+        for SettingsMsg::Loaded(loaded) in pending {
+            if !s.settings_touched && s.settings != loaded {
+                s.settings = loaded;
+                changed = true;
+            }
         }
     }
     if let Some(hrx) = s.hrx.as_ref() {
@@ -3222,6 +3287,53 @@ mod tests {
             (serial, p.path.clone()),
             p.files.iter().map(|f| f.rel_path.clone()).collect(),
         )
+    }
+
+    #[test]
+    fn set_setting_updates_the_state_and_sends_one_save() {
+        let mut s = State::default();
+        assert_eq!(s.settings, Settings::default());
+        assert!(set_setting(&mut s, SettingChange::KeepInTray(false)));
+        assert!(set_setting(&mut s, SettingChange::CacheCapGb(8)));
+        assert!(!set_setting(&mut s, SettingChange::CacheCapGb(8)));
+        assert!(set_setting(&mut s, SettingChange::Autostart(true)));
+        assert_eq!(
+            s.settings,
+            Settings {
+                autostart: true,
+                keep_in_tray: false,
+                cache_cap_gb: 8
+            }
+        );
+        assert_eq!(
+            s.cache_cmds.last(),
+            Some(&CacheCmd::SaveSettings(s.settings.clone()))
+        );
+        assert_eq!(s.cache_cmds.len(), 3);
+    }
+
+    #[test]
+    fn drain_installs_loaded_settings_unless_the_user_already_changed_one() {
+        let (tx, rx) = mpsc::channel();
+        let mut s = State {
+            settings_rx: Some(rx),
+            ..State::default()
+        };
+        let loaded = Settings {
+            autostart: true,
+            keep_in_tray: true,
+            cache_cap_gb: 16,
+        };
+        tx.send(SettingsMsg::Loaded(loaded.clone())).unwrap();
+        assert!(drain(&mut s));
+        assert_eq!(s.settings, loaded);
+        let mut t = State::default();
+        set_setting(&mut t, SettingChange::KeepInTray(false));
+        let (tx, rx) = mpsc::channel();
+        t.settings_rx = Some(rx);
+        tx.send(SettingsMsg::Loaded(loaded)).unwrap();
+        assert!(!drain(&mut t));
+        assert!(!t.settings.keep_in_tray);
     }
 
     #[test]

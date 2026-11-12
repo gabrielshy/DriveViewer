@@ -15,6 +15,8 @@ use dv_preview::video::MAX_FFMPEG;
 use dv_preview::{ColorSlot, Kind, PreviewError, SLOTS, TILE_LONG_EDGE, dominant_colors, for_file};
 use dv_scan::{FileEntry, FileKind, Wake};
 
+use crate::logging;
+
 #[derive(Clone, Debug)]
 pub struct PreviewJob {
     pub serial: u32,
@@ -423,9 +425,9 @@ fn worker(
         Ok(c) => Some(c),
         Err(e) => {
             CACHE_UNAVAILABLE_LOGGED.call_once(|| {
-                eprintln!(
+                logging::log(format!(
                     "dv: preview cache unavailable ({e}); previews will be made but not cached"
-                );
+                ));
             });
             None
         }
@@ -526,10 +528,10 @@ fn colors_for_tile(
 fn lookup_colors(c: &Cache, key: &FileKey) -> Option<[ColorSlot; SLOTS]> {
     c.colors_lookup(key.serial, key.rel_path, key.size, key.modified)
         .unwrap_or_else(|e| {
-            eprintln!(
+            logging::log(format!(
                 "dv: color lookup failed for {}: {e}",
                 key.rel_path.display()
-            );
+            ));
             None
         })
 }
@@ -554,10 +556,10 @@ fn make_tile(mut cache: Option<&mut Cache>, job: &PreviewJob, tier: Tier) -> Mad
 
     if let Some(c) = cache.as_deref() {
         let found = c.lookup(&key).unwrap_or_else(|e| {
-            eprintln!(
+            logging::log(format!(
                 "dv: cache lookup failed for {}: {e}; making the preview again",
                 job.entry.rel_path.display()
-            );
+            ));
             Lookup::Miss
         });
         match found {
@@ -600,7 +602,10 @@ fn make_tile(mut cache: Option<&mut Cache>, job: &PreviewJob, tier: Tier) -> Mad
             if let Some(c) = cache.as_deref_mut()
                 && let Err(e) = c.store(&key, &thumb)
             {
-                eprintln!("dv: could not cache {}: {e}", job.entry.rel_path.display());
+                logging::log(format!(
+                    "dv: could not cache {}: {e}",
+                    job.entry.rel_path.display()
+                ));
             }
             if want_tile {
                 return Made::tile(tile_from_jpeg(&thumb.jpeg).map(Some), thumb.jpeg);
@@ -655,10 +660,10 @@ fn store_colors(cache: Option<&mut Cache>, key: &FileKey, colors: &[ColorSlot; S
     if let Some(c) = cache
         && let Err(e) = c.colors_store(key.serial, key.rel_path, key.size, key.modified, colors)
     {
-        eprintln!(
+        logging::log(format!(
             "dv: could not cache colors of {}: {e}",
             key.rel_path.display()
-        );
+        ));
     }
 }
 

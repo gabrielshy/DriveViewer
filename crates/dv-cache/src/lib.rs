@@ -95,6 +95,10 @@ CREATE TABLE IF NOT EXISTS colors (
     weight         REAL    NOT NULL,
     PRIMARY KEY (drive_serial, rel_key, slot)
 );
+CREATE TABLE IF NOT EXISTS settings (
+    key            TEXT PRIMARY KEY,
+    value          TEXT
+);
 ";
 
 /// Bumped whenever cached thumbnails made by older code are wrong in a way size and mtime
@@ -174,6 +178,65 @@ impl Cache {
             dir: dir.to_path_buf(),
             db,
         })
+    }
+
+    /// `open`, retried for up to `within` while another connection holds the database
+    /// ("database is locked" / busy): a first open on a fresh directory switches to WAL and
+    /// migrates, and a concurrent open can fail even with the busy timeout. Any other error is
+    /// returned at once.
+    pub fn open_retrying(dir: &Path, within: std::time::Duration) -> Result<Cache, CacheError> {
+        let deadline = std::time::Instant::now() + within;
+        loop {
+            match Cache::open(dir) {
+                Err(CacheError::Db(rusqlite::Error::SqliteFailure(e, _)))
+                    if matches!(
+                        e.code,
+                        rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked
+                    ) && std::time::Instant::now() < deadline =>
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+                other => return other,
+            }
+        }
+    }
+
+    /// A stored setting, `None` when never set.
+    pub fn setting_get(&self, key: &str) -> Option<String> {
+        self.db
+            .query_row(
+                "SELECT value FROM settings WHERE key = ?1",
+                params![key],
+                |r| r.get::<_, Option<String>>(0),
+            )
+            .optional()
+            .ok()
+            .flatten()
+            .flatten()
+    }
+
+    pub fn setting_set(&mut self, key: &str, value: &str) -> Result<(), CacheError> {
+        self.db.execute(
+            "INSERT INTO settings (key, value) VALUES (?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![key, value],
+        )?;
+        Ok(())
+    }
+
+    /// Total size in bytes of every file under the thumbs directory.
+    pub fn thumbs_bytes(&self) -> u64 {
+        fn walk(dir: &Path) -> u64 {
+            let Ok(rd) = fs::read_dir(dir) else { return 0 };
+            rd.flatten()
+                .map(|e| match e.metadata() {
+                    Ok(m) if m.is_dir() => walk(&e.path()),
+                    Ok(m) => m.len(),
+                    Err(_) => 0,
+                })
+                .sum()
+        }
+        walk(&self.dir.join("thumbs"))
     }
 
     pub fn thumb_path(&self, serial: u32, rel_path: &Path) -> PathBuf {
@@ -548,6 +611,47 @@ mod tests {
             size,
             modified: UNIX_EPOCH + Duration::from_secs(secs),
         }
+    }
+
+    #[test]
+    fn settings_round_trip_and_overwrite() {
+        let dir = tempfile::tempdir().unwrap();
+        {
+            let mut cache = Cache::open(dir.path()).unwrap();
+            assert_eq!(cache.setting_get("autostart"), None);
+            cache.setting_set("autostart", "true").unwrap();
+            cache.setting_set("cache_cap_gb", "8").unwrap();
+            cache.setting_set("autostart", "false").unwrap();
+        }
+        let cache = Cache::open(dir.path()).unwrap();
+        assert_eq!(cache.setting_get("autostart").as_deref(), Some("false"));
+        assert_eq!(cache.setting_get("cache_cap_gb").as_deref(), Some("8"));
+    }
+
+    #[test]
+    fn thumbs_bytes_sums_nested_files_and_all_stars_lists_every_drive() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cache = Cache::open(dir.path()).unwrap();
+        assert_eq!(cache.thumbs_bytes(), 0);
+        fs::create_dir_all(dir.path().join("thumbs").join("0000000A")).unwrap();
+        fs::write(dir.path().join("thumbs").join("a.jpg"), [0u8; 10]).unwrap();
+        fs::write(
+            dir.path().join("thumbs").join("0000000A").join("b.jpg"),
+            [0u8; 5],
+        )
+        .unwrap();
+        assert_eq!(cache.thumbs_bytes(), 15);
+        cache.set_star(2, Path::new(r"B\x.jpg"), true).unwrap();
+        cache.set_star(1, Path::new(r"A\Y.jpg"), true).unwrap();
+        let mut stars = cache.all_stars().unwrap();
+        stars.sort();
+        assert_eq!(
+            stars,
+            vec![
+                (1, PathBuf::from(r"A\Y.jpg")),
+                (2, PathBuf::from(r"B\x.jpg"))
+            ]
+        );
     }
 
     #[test]
