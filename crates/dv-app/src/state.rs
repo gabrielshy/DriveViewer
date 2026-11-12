@@ -827,6 +827,7 @@ pub fn plan_previews(s: &mut State, serial: u32) {
         return;
     };
     let root = tree.root.clone();
+    let scan_gen = view.scan_gen;
     let mut pick_jobs = Vec::new();
     let mut rest_jobs = Vec::new();
     let mut picks_by_project = Vec::new();
@@ -841,6 +842,7 @@ pub fn plan_previews(s: &mut State, serial: u32) {
             for f in &picked {
                 pick_jobs.push(PreviewJob {
                     serial,
+                    scan_gen,
                     root: root.clone(),
                     entry: (*f).clone(),
                 });
@@ -864,6 +866,7 @@ pub fn plan_previews(s: &mut State, serial: u32) {
                 {
                     rest_jobs.push(PreviewJob {
                         serial,
+                        scan_gen,
                         root: root.clone(),
                         entry: f.clone(),
                     });
@@ -1475,6 +1478,7 @@ fn replan_picks(s: &mut State, serial: u32, only: Option<&Path>) -> bool {
         return false;
     };
     let done = view.status == ScanStatus::Done;
+    let scan_gen = view.scan_gen;
     let Some(tree) = view.tree.as_ref() else {
         return false;
     };
@@ -1531,6 +1535,7 @@ fn replan_picks(s: &mut State, serial: u32, only: Option<&Path>) -> bool {
             s.thumbs.insert(tk, ThumbState::Pending);
             jobs.push(PreviewJob {
                 serial,
+                scan_gen,
                 root: root.clone(),
                 entry: f.clone(),
             });
@@ -2100,12 +2105,14 @@ pub fn start_hashing(s: &mut State, serial: u32) {
     };
     let root = d.drive.root();
     let letter = d.drive.letter;
+    let scan_gen = d.scan_gen;
     let sets = hash_candidates(tree);
     let jobs: Vec<HashJob> = sets
         .iter()
         .flatten()
         .map(|f| HashJob {
             serial,
+            scan_gen,
             root: root.clone(),
             entry: f.clone(),
         })
@@ -2187,10 +2194,10 @@ pub fn apply_hashes(s: &mut State, msgs: Vec<HashMsg>) -> bool {
     let mut completed: HashMap<u32, Vec<usize>> = HashMap::new();
     let mut changed = false;
     for m in msgs {
-        let done = s
-            .drives
-            .iter()
-            .any(|d| d.drive.serial == m.serial && d.status == ScanStatus::Done);
+        // A result from an earlier scan (the drive was re-plugged since) is dropped.
+        let done = s.drives.iter().any(|d| {
+            d.drive.serial == m.serial && d.status == ScanStatus::Done && d.scan_gen == m.scan_gen
+        });
         if !done {
             continue;
         }
@@ -2254,13 +2261,14 @@ fn drive_root(s: &State, serial: u32) -> Option<PathBuf> {
 /// (the pipeline would skip a queued duplicate anyway). Nothing happens while the drive is
 /// disconnected.
 fn request_tiles(s: &mut State, serial: u32, root: &Path, files: &[FileEntry]) -> usize {
-    let connected = s
+    let Some(scan_gen) = s
         .drives
         .iter()
-        .any(|d| d.drive.serial == serial && d.status != ScanStatus::Disconnected);
-    if !connected {
+        .find(|d| d.drive.serial == serial && d.status != ScanStatus::Disconnected)
+        .map(|d| d.scan_gen)
+    else {
         return 0;
-    }
+    };
     let mut jobs = Vec::new();
     for f in files {
         if f.kind == FileKind::Other {
@@ -2274,6 +2282,7 @@ fn request_tiles(s: &mut State, serial: u32, root: &Path, files: &[FileEntry]) -
         s.demand_order.push_back(key);
         jobs.push(PreviewJob {
             serial,
+            scan_gen,
             root: root.to_path_buf(),
             entry: f.clone(),
         });
@@ -2518,6 +2527,14 @@ fn drain(s: &mut State) -> bool {
 }
 
 fn apply_preview(s: &mut State, m: PreviewMsg) -> bool {
+    // A result for a job made before the drive was re-plugged and rescanned is dropped whole:
+    // its tile, failure and colors describe the old scan.
+    if s.drives
+        .iter()
+        .any(|d| d.drive.serial == m.serial && d.scan_gen != m.scan_gen)
+    {
+        return false;
+    }
     if m.colors_only {
         if let Some(c) = m.colors {
             insert_colors(s, m.serial, m.rel_path, c);
@@ -3210,6 +3227,7 @@ mod tests {
         s.prx = Some(prx);
         ptx.send(PreviewMsg {
             serial: 1,
+            scan_gen: 0,
             rel_path: PathBuf::from("x.jpg"),
             tier: Tier::Rest,
             result: Err("nope".into()),
@@ -3227,6 +3245,7 @@ mod tests {
     fn msg(rel: &str, tier: Tier, result: Result<Option<Tile>, String>) -> PreviewMsg {
         PreviewMsg {
             serial: 1,
+            scan_gen: 0,
             rel_path: PathBuf::from(rel),
             tier,
             result,
@@ -3329,6 +3348,7 @@ mod tests {
         m.colors_only = true;
         let again = PreviewMsg {
             serial: m.serial,
+            scan_gen: m.scan_gen,
             rel_path: m.rel_path.clone(),
             tier: m.tier,
             result: Ok(None),
@@ -3475,6 +3495,57 @@ mod tests {
             s.thumbs.get(&(1, PathBuf::from("c.jpg"))),
             Some(ThumbState::Failed)
         ));
+    }
+
+    #[test]
+    fn a_preview_result_from_an_older_scan_generation_changes_nothing() {
+        let mut s = State::default();
+        fixture(&mut s);
+        s.drives[0].scan_gen = 2;
+        let rel = PathBuf::from("Gym\\Gym Edit Footage\\Gym Edit Footage-1.jpg");
+        let key = (FX, rel.clone());
+        s.thumbs.insert(key.clone(), ThumbState::Pending);
+        let stale = |colors_only: bool| PreviewMsg {
+            serial: FX,
+            scan_gen: 1,
+            rel_path: rel.clone(),
+            tier: Tier::Picks,
+            result: Err("from the old drive".into()),
+            colors: Some(slots(0.5)),
+            colors_only,
+        };
+        assert!(!apply_preview(&mut s, stale(false)));
+        assert!(!apply_preview(&mut s, stale(true)));
+        assert!(matches!(s.thumbs.get(&key), Some(ThumbState::Pending)));
+        assert!(s.color_index.is_empty(), "no colors from an old scan");
+        assert!(s.touched.is_empty() && !s.colors_dirty);
+        // The current generation still lands.
+        let mut current = stale(false);
+        current.scan_gen = 2;
+        assert!(apply_preview(&mut s, current));
+        assert!(matches!(s.thumbs.get(&key), Some(ThumbState::Failed)));
+        assert!(s.color_index.contains(FX, &rel));
+    }
+
+    #[test]
+    fn a_hash_result_from_an_older_scan_generation_changes_nothing() {
+        let mut s = State::default();
+        fixture(&mut s);
+        open_storage(&mut s, FX);
+        s.drives[0].scan_gen = 2;
+        begin_hashing(
+            &mut s,
+            FX,
+            vec![vec![raw("A\\x.ARW", MIB), raw("B\\y.ARW", MIB)]],
+        );
+        let mut stale = hash_msg(FX, "A\\x.ARW", 1);
+        stale.scan_gen = 1;
+        assert!(!apply_hash(&mut s, stale));
+        assert_eq!(s.storage[&FX].candidates_pending, 2, "nothing recorded");
+        let mut current = hash_msg(FX, "A\\x.ARW", 1);
+        current.scan_gen = 2;
+        assert!(apply_hash(&mut s, current));
+        assert_eq!(s.storage[&FX].candidates_pending, 1);
     }
 
     #[test]
@@ -4693,6 +4764,7 @@ mod tests {
     fn hash_msg(serial: u32, rel: &str, h: u8) -> HashMsg {
         HashMsg {
             serial,
+            scan_gen: 0,
             rel_path: PathBuf::from(rel),
             result: Ok([h; 32]),
         }
@@ -4891,6 +4963,7 @@ mod tests {
             &mut s,
             HashMsg {
                 serial: FX,
+                scan_gen: 0,
                 rel_path: PathBuf::from("B\\other.ARW"),
                 result: Err("changed".into()),
             }

@@ -40,6 +40,9 @@ pub fn head_tail_hash(path: &Path, size: u64) -> io::Result<[u8; 32]> {
 #[derive(Clone, Debug)]
 pub struct HashJob {
     pub serial: u32,
+    /// The drive's scan generation the job was made for; echoed on its `HashMsg`, so a result
+    /// that arrives after the drive was re-plugged and rescanned can be told apart.
+    pub scan_gen: u32,
     pub root: PathBuf,
     pub entry: FileEntry,
 }
@@ -47,6 +50,8 @@ pub struct HashJob {
 #[derive(Debug)]
 pub struct HashMsg {
     pub serial: u32,
+    /// The `scan_gen` of the job this result is for.
+    pub scan_gen: u32,
     pub rel_path: PathBuf,
     pub result: Result<[u8; 32], String>,
 }
@@ -209,6 +214,7 @@ fn worker(shared: Arc<Shared>, cache_dir: PathBuf, tx: Sender<HashMsg>, wake: Wa
         if tx
             .send(HashMsg {
                 serial: job.serial,
+                scan_gen: job.scan_gen,
                 rel_path: job.entry.rel_path.clone(),
                 result,
             })
@@ -220,13 +226,17 @@ fn worker(shared: Arc<Shared>, cache_dir: PathBuf, tx: Sender<HashMsg>, wake: Wa
     }
 }
 
-/// Checks the file is still there at the expected size, then serves the hash from the cache or
-/// computes and stores it. Errors (IO, a changed file) are reported and never stored.
+/// Checks the file is still there at the size and modified time the scan saw, then serves the
+/// hash from the cache or computes and stores it. Errors (IO, a changed file) are reported and
+/// never stored.
 fn hash_one(cache: Option<&mut Cache>, job: &HashJob) -> Result<[u8; 32], String> {
     let e = &job.entry;
     let full = job.root.join(&e.rel_path);
     let meta = std::fs::metadata(&full).map_err(|err| err.to_string())?;
-    if !meta.is_file() || meta.len() != e.size {
+    // A same-size re-save since the scan would otherwise be hashed fresh and stored under the
+    // scan's (older) mtime.
+    let modified = meta.modified().map_err(|err| err.to_string())?;
+    if !meta.is_file() || meta.len() != e.size || modified != e.modified {
         return Err("changed".into());
     }
     if let Some(c) = cache.as_deref() {
@@ -277,6 +287,7 @@ mod tests {
         let meta = std::fs::metadata(root.join(rel)).unwrap();
         HashJob {
             serial: 0xBEEF,
+            scan_gen: 0,
             root: root.to_path_buf(),
             entry: FileEntry {
                 rel_path: PathBuf::from(rel),
@@ -472,6 +483,65 @@ mod tests {
                 None
             );
         }
+    }
+
+    #[test]
+    fn a_file_whose_mtime_changed_is_reported_changed_and_not_stored() {
+        let drive = tempfile::tempdir().unwrap();
+        let cache_dir = tempfile::tempdir().unwrap();
+        write(drive.path(), "edited.jpg", &pattern(5000));
+        let mut edited = job(drive.path(), "edited.jpg");
+        // Same size, but the scan saw an older modified time: the file was re-saved since.
+        edited.entry.modified -= Duration::from_secs(60);
+        // A hash cached for the scan's (size, mtime) must not be served either.
+        let mut cache = Cache::open(cache_dir.path()).unwrap();
+        cache
+            .hash_store(
+                edited.serial,
+                &edited.entry.rel_path,
+                edited.entry.size,
+                edited.entry.modified,
+                [9u8; 32],
+            )
+            .unwrap();
+        drop(cache);
+        let current = job(drive.path(), "edited.jpg");
+        let (tx, rx) = mpsc::channel();
+        let pool = Hasher::start(cache_dir.path().to_path_buf(), 1, tx, Arc::new(|| {}));
+        pool.submit(vec![edited.clone()]);
+        let msgs = collect(&rx, 1);
+        assert_eq!(msgs.len(), 1);
+        assert_eq!(msgs[0].result.as_ref().unwrap_err(), "changed");
+        pool.shutdown();
+        let cache = Cache::open(cache_dir.path()).unwrap();
+        assert_eq!(
+            cache
+                .hash_lookup(
+                    current.serial,
+                    &current.entry.rel_path,
+                    current.entry.size,
+                    current.entry.modified
+                )
+                .unwrap(),
+            None,
+            "nothing stored for the file as it is now"
+        );
+    }
+
+    #[test]
+    fn a_result_carries_its_jobs_scan_generation() {
+        let drive = tempfile::tempdir().unwrap();
+        let cache_dir = tempfile::tempdir().unwrap();
+        write(drive.path(), "a.bin", &pattern(100));
+        let mut j = job(drive.path(), "a.bin");
+        j.scan_gen = 7;
+        let (tx, rx) = mpsc::channel();
+        let pool = Hasher::start(cache_dir.path().to_path_buf(), 1, tx, Arc::new(|| {}));
+        pool.submit(vec![j]);
+        let msgs = collect(&rx, 1);
+        assert_eq!(msgs[0].scan_gen, 7);
+        assert!(msgs[0].result.is_ok());
+        pool.shutdown();
     }
 
     #[test]
