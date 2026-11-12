@@ -1,9 +1,11 @@
-use dv_scan::Project;
+use dv_scan::{FileKind, Project};
 use rune::{El, SurfaceFit, col, el, row, text};
 
 use crate::format;
 use crate::state::{State, ThumbState, open_project};
 use crate::theme::{self, RADIUS_CARD, palette};
+
+use super::project::video_badge;
 
 /// "2026.10.24 Dance Night" shows as "Dance Night"; a name without a date is unchanged.
 pub fn display_name(p: &Project) -> String {
@@ -51,9 +53,14 @@ pub fn card(s: &State, serial: u32, bucket_name: &str, p: &Project) -> El {
     // alternating tones, and a failed or missing one falls back to the darker tone.
     let tile = |i: usize| {
         let key = format!("tile-{serial:08X}-{}-{i}", p.name);
-        let base = el().key(key).grow(1.0).min_w(0.0).h(52.0);
+        let base = el().key(key.clone()).grow(1.0).min_w(0.0).h(52.0);
         let Some(rel) = picks.and_then(|v| v.get(i)) else {
             return base.fill(pal.tile_a);
+        };
+        let base = if dv_scan::kind_of(rel) == FileKind::Video {
+            base.child(video_badge(format!("vbadge-{key}")))
+        } else {
+            base
         };
         match s.thumbs.get(&(serial, rel.clone())) {
             Some(ThumbState::Ready(img)) => base

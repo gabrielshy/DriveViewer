@@ -15,7 +15,7 @@ use dv_scan::{
 };
 use rune::{AppHandle, Image, ImageCache, TextEdit, Tx, Waker};
 
-use crate::cache_ops::{CacheCmd, CacheOps, ColorsMsg, Replies, SettingsMsg, StarsMsg};
+use crate::cache_ops::{CacheCmd, CacheMsg, CacheOps, ColorsMsg, Replies, SettingsMsg, StarsMsg};
 use crate::collage::{Collage, live_path};
 use crate::colors::{self, ColorIndex, ColorQuery, ColorResult};
 use crate::info::{self, InfoMsg};
@@ -156,6 +156,26 @@ pub struct State {
     settings_rx: Option<Receiver<SettingsMsg>>,
     /// The cache-writer thread: every star read and write goes through it.
     cache_ops: Option<CacheOps>,
+    /// Usage replies from the cache thread.
+    usage_rx: Option<Receiver<CacheMsg>>,
+    /// Bytes of cached thumbnails, from the cache thread's latest `CacheMsg::Usage`.
+    pub cache_bytes: Option<u64>,
+    /// The cache directory, set by `setup` (the Settings screen shows it).
+    pub cache_location: Option<PathBuf>,
+    /// When "Clear cache" was pressed once; a second press within `CLEAR_CONFIRM` clears.
+    clear_armed: Option<Instant>,
+    /// Thumbnails shown since the last `Touch`, sent in batches by `poll`.
+    touched: Vec<(u32, PathBuf)>,
+    /// `poll` clock when `touched` started filling.
+    touched_since: Option<f64>,
+    /// The startup eviction (`STARTUP_EVICT_SECS` after start) was sent.
+    startup_evicted: bool,
+    /// Drives whose scan finished and whose eviction waits for their Rest tier to drain, with
+    /// the scan generation it is for. `poll` sends each once.
+    evict_waiting: HashMap<u32, u32>,
+    /// Test-only: stands in for the pipeline's queued Rest jobs of every drive.
+    #[cfg(test)]
+    pub(crate) test_rest_pending: Option<usize>,
     drx: Option<Receiver<DriveEvent>>,
     watcher: Option<dv_drives::WatchHandle>,
     /// Shared scan channel and waker, set by `setup`; `None` in tests that never ran it.
@@ -434,12 +454,17 @@ pub fn setup(s: &mut State, wake: Waker) {
     s.drag_rx = Some(drag_rx);
     let (setx, setrx) = mpsc::channel::<SettingsMsg>();
     s.settings_rx = Some(setrx);
+    let (utx, urx) = mpsc::channel::<CacheMsg>();
+    s.usage_rx = Some(urx);
+    // A scene may have set its own (the Settings snapshot shows a stable path).
+    s.cache_location.get_or_insert_with(|| cache_dir.clone());
     s.cache_ops = Some(CacheOps::start(
         cache_dir,
         Replies {
             stars: stx,
             colors: ctx,
             settings: setx,
+            cache: utx,
         },
         wake.clone(),
     ));
@@ -635,6 +660,7 @@ pub fn apply_gen(s: &mut State, serial: u32, generation: u32, msg: ScanMsg) -> b
         plan_previews(s, serial);
         rebuild_storage(s, serial);
         queue_hashing(s, serial);
+        queue_evict(s, serial);
         rebuild_project(s, serial);
         drop_failed_visible(s, serial);
         refresh_visible_tiles(s, serial);
@@ -923,6 +949,12 @@ pub fn set_setting(s: &mut State, change: SettingChange) -> bool {
         return false;
     }
     send_cache(s, CacheCmd::SaveSettings(s.settings.clone()));
+    // A lower cap applies at once; a higher one waits for the next eviction.
+    if let SettingChange::CacheCapGb(gb) = change
+        && gb < before.cache_cap_gb
+    {
+        request_evict(s);
+    }
     // Tests never touch the real Run value.
     #[cfg(not(test))]
     if let SettingChange::Autostart(on) = change {
@@ -938,6 +970,156 @@ pub fn set_setting(s: &mut State, change: SettingChange) -> bool {
         }
     }
     true
+}
+
+/// The thumbnail cap choices on the Settings screen, in GB.
+pub const CAP_CHOICES: [u32; 5] = [1, 2, 4, 8, 16];
+/// How long the first "Clear cache" press waits for the second.
+pub const CLEAR_CONFIRM: Duration = Duration::from_secs(4);
+/// Seconds after start before the first eviction, so startup's disk work goes first.
+pub const STARTUP_EVICT_SECS: f64 = 30.0;
+/// Shown thumbnails batched per `Touch`.
+pub const TOUCH_BATCH: usize = 256;
+/// Seconds a smaller `Touch` batch waits before it is sent anyway.
+pub const TOUCH_SECS: f64 = 5.0;
+
+/// The cap in bytes (decimal GB, as the screen shows them).
+pub fn cap_bytes(gb: u32) -> u64 {
+    gb as u64 * 1_000_000_000
+}
+
+/// `(serial, path_key)` of the contact-sheet picks of connected drives: the eviction keeps
+/// their thumbnails for last.
+fn evict_protect(s: &State) -> Vec<(u32, String)> {
+    let mut out: Vec<(u32, String)> = s
+        .picks
+        .iter()
+        .filter(|((serial, _), _)| s.is_connected(*serial))
+        .flat_map(|((serial, _), v)| v.iter().map(move |p| (*serial, path_key(p))))
+        .collect();
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// Asks the cache thread to bring the thumbnails under the cap.
+fn request_evict(s: &mut State) {
+    let cmd = CacheCmd::Evict {
+        cap_bytes: cap_bytes(s.settings.cache_cap_gb),
+        protect: evict_protect(s),
+    };
+    send_cache(s, cmd);
+}
+
+/// After a scan's `Done`: the drive's eviction waits until its Rest tier is drained (`poll`
+/// checks). A new scan replaces an earlier wait.
+fn queue_evict(s: &mut State, serial: u32) {
+    if let Some(generation) = s
+        .drives
+        .iter()
+        .find(|d| d.drive.serial == serial)
+        .map(|d| d.scan_gen)
+    {
+        s.evict_waiting.insert(serial, generation);
+    }
+}
+
+/// Rest jobs of one drive still queued in the preview pipeline.
+fn rest_pending(s: &State, serial: u32) -> usize {
+    #[cfg(test)]
+    if let Some(n) = s.test_rest_pending {
+        return n;
+    }
+    s.pipeline
+        .as_ref()
+        .map_or(0, |p| p.rest_pending_for(serial))
+}
+
+/// Opens the Settings screen and asks the cache thread for the thumbnails' size.
+pub fn open_settings(s: &mut State) {
+    s.view = View::Settings;
+    s.project = None;
+    s.clear_armed = None;
+    send_cache(s, CacheCmd::Usage);
+}
+
+impl State {
+    /// "Clear cache" was pressed once and waits for the confirming press.
+    pub fn clear_armed(&self) -> bool {
+        self.clear_armed.is_some()
+    }
+}
+
+/// A press of "Clear cache" at `now`. The first press only arms it; a second press within
+/// `CLEAR_CONFIRM` sends `Clear` (thumbnails and their rows; stars, settings and hashes stay).
+/// A press after the window arms it again. True when something changed.
+pub fn press_clear(s: &mut State, now: Instant) -> bool {
+    match s.clear_armed {
+        Some(at) if now.saturating_duration_since(at) < CLEAR_CONFIRM => {
+            s.clear_armed = None;
+            send_cache(s, CacheCmd::Clear);
+        }
+        _ => s.clear_armed = Some(now),
+    }
+    true
+}
+
+/// The cache's share of `poll`: the startup eviction, the evictions waiting for a drive's Rest
+/// tier, the batched `Touch` and the end of an unconfirmed "Clear cache". True when the screen
+/// changed (only the clear button's label can).
+fn poll_cache(s: &mut State, now: f64, tx: &mut Tx) -> bool {
+    if !s.startup_evicted {
+        if now >= STARTUP_EVICT_SECS {
+            s.startup_evicted = true;
+            request_evict(s);
+        } else {
+            tx.wake_after(Duration::from_secs_f64(STARTUP_EVICT_SECS - now));
+        }
+    }
+    if !s.evict_waiting.is_empty() {
+        let ready: Vec<(u32, u32)> = s
+            .evict_waiting
+            .iter()
+            .map(|(&serial, &generation)| (serial, generation))
+            .filter(|&(serial, _)| {
+                rest_pending(s, serial) == 0 && previews_pending(s, serial) == (0, 0)
+            })
+            .collect();
+        let mut send = false;
+        for (serial, generation) in ready {
+            s.evict_waiting.remove(&serial);
+            send |= s
+                .drives
+                .iter()
+                .any(|d| d.drive.serial == serial && d.scan_gen == generation);
+        }
+        if send {
+            request_evict(s);
+        }
+    }
+    if !s.touched.is_empty() {
+        let since = *s.touched_since.get_or_insert(now);
+        if s.touched.len() >= TOUCH_BATCH || now - since >= TOUCH_SECS {
+            let keys = std::mem::take(&mut s.touched);
+            s.touched_since = None;
+            send_cache(s, CacheCmd::Touch(keys));
+        } else {
+            tx.wake_after(Duration::from_secs_f64(TOUCH_SECS - (now - since)));
+        }
+    }
+    match s.clear_armed {
+        Some(at) => {
+            let elapsed = at.elapsed();
+            if elapsed >= CLEAR_CONFIRM {
+                s.clear_armed = None;
+                s.view == View::Settings
+            } else {
+                tx.wake_after(CLEAR_CONFIRM - elapsed);
+                false
+            }
+        }
+        None => false,
+    }
 }
 
 /// After a scan's `Done`: the drive's old color entries go (files may have changed or gone)
@@ -2178,6 +2360,7 @@ pub fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     changed |= poll_colors(s, now, tx);
     changed |= poll_drag_watchdog(s, now, tx);
     changed |= poll_drag_note(s, now, tx);
+    changed |= poll_cache(s, now, tx);
     if app_handle().is_some_and(|h| h.is_visible()) {
         note_shown();
     }
@@ -2282,6 +2465,15 @@ fn drain(s: &mut State) -> bool {
             }
         }
     }
+    if let Some(urx) = s.usage_rx.as_ref() {
+        let pending: Vec<CacheMsg> = urx.try_iter().collect();
+        for CacheMsg::Usage { bytes } in pending {
+            if s.cache_bytes != Some(bytes) {
+                s.cache_bytes = Some(bytes);
+                changed |= s.view == View::Settings;
+            }
+        }
+    }
     if let Some(hrx) = s.hrx.as_ref() {
         let pending: Vec<HashMsg> = hrx.try_iter().collect();
         if !pending.is_empty() {
@@ -2367,6 +2559,10 @@ fn apply_preview(s: &mut State, m: PreviewMsg) -> bool {
         // Not planned (a Rest-tier file we do not show yet, or a stale drive). Remember
         // nothing: Milestone 3 will index these for the Project screen.
         return false;
+    }
+    if matches!(m.result, Ok(Some(_))) {
+        // A tile read from (or just made into) the cache: recently used, for the eviction.
+        s.touched.push(key.clone());
     }
     let state = match m.result {
         Ok(Some(tile)) => match s.images.as_ref() {
@@ -4470,6 +4666,7 @@ mod tests {
             View::Starred => "starred",
             View::Colors => "colors",
             View::Storage { .. } => "storage",
+            View::Settings => "settings",
         }
     }
 
@@ -4726,6 +4923,121 @@ mod tests {
             vec![vec![raw("A\\x.ARW", MIB), raw("B\\y.ARW", MIB)]],
         );
         assert!(apply_hash(&mut s, hash_msg(FX, "A\\x.ARW", 1)));
+    }
+
+    fn evicts(s: &State) -> Vec<(u64, Vec<(u32, String)>)> {
+        s.cache_cmds
+            .iter()
+            .filter_map(|c| match c {
+                CacheCmd::Evict { cap_bytes, protect } => Some((*cap_bytes, protect.clone())),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn eviction_waits_for_the_drives_rest_tier_and_runs_once_per_scan() {
+        let mut s = State::default();
+        fixture(&mut s);
+        s.startup_evicted = true;
+        let mut tx = Tx::default();
+        s.test_rest_pending = Some(40);
+        s.test_previews_pending = Some((0, 0));
+        assert!(apply(
+            &mut s,
+            FX,
+            ScanMsg::Done(candidate_tree(&["a.ARW", "b.ARW"]))
+        ));
+        poll_cache(&mut s, 1.0, &mut tx);
+        assert!(evicts(&s).is_empty(), "rest tier still queued");
+        s.test_rest_pending = Some(0);
+        s.test_previews_pending = Some((0, 2));
+        poll_cache(&mut s, 2.0, &mut tx);
+        assert!(evicts(&s).is_empty(), "picks still running");
+        s.test_previews_pending = Some((0, 0));
+        assert!(!poll_cache(&mut s, 3.0, &mut tx), "not a visible change");
+        let sent = evicts(&s);
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].0, cap_bytes(4));
+        // The drive's contact-sheet picks are protected (the new tree's picks).
+        let picks: Vec<(u32, String)> = s
+            .picks
+            .iter()
+            .flat_map(|((serial, _), v)| v.iter().map(|p| (*serial, path_key(p))))
+            .collect();
+        assert!(!picks.is_empty());
+        assert!(picks.iter().all(|k| sent[0].1.contains(k)));
+        poll_cache(&mut s, 4.0, &mut tx);
+        assert_eq!(evicts(&s).len(), 1, "once per scan");
+    }
+
+    #[test]
+    fn the_startup_eviction_comes_after_thirty_seconds_and_protects_connected_picks_only() {
+        let mut s = State::default();
+        fixture(&mut s);
+        s.picks.insert(
+            (FX, PathBuf::from("F:\\P")),
+            vec![PathBuf::from("P\\A.JPG")],
+        );
+        s.picks.insert(
+            (0xBEEF, PathBuf::from("G:\\Q")),
+            vec![PathBuf::from("Q\\b.jpg")],
+        );
+        let mut tx = Tx::default();
+        poll_cache(&mut s, 10.0, &mut tx);
+        assert!(evicts(&s).is_empty());
+        poll_cache(&mut s, 30.0, &mut tx);
+        assert_eq!(
+            evicts(&s),
+            vec![(cap_bytes(4), vec![(FX, "p\\a.jpg".to_string())])],
+            "an unknown (unconnected) drive's picks are not protected"
+        );
+        poll_cache(&mut s, 60.0, &mut tx);
+        assert_eq!(evicts(&s).len(), 1);
+    }
+
+    #[test]
+    fn shown_tiles_are_touched_in_batches_and_usage_replies_redraw_only_settings() {
+        let mut s = State::default();
+        fixture(&mut s);
+        s.startup_evicted = true;
+        let rel = PathBuf::from("Client Work\\2026.10.24 Dance Night\\RAW\\DSC01.ARW");
+        s.thumbs.insert((FX, rel.clone()), ThumbState::Pending);
+        let mut m = msg("x", Tier::Demand, Ok(None));
+        m.rel_path = rel.clone();
+        m.serial = FX;
+        m.result = Ok(Some(crate::previews::Tile {
+            width: 1,
+            height: 1,
+            rgba: vec![0; 4],
+        }));
+        apply_preview(&mut s, m);
+        let mut tx = Tx::default();
+        poll_cache(&mut s, 100.0, &mut tx);
+        let touches = |s: &State| {
+            s.cache_cmds
+                .iter()
+                .filter(|c| matches!(c, CacheCmd::Touch(_)))
+                .count()
+        };
+        assert_eq!(touches(&s), 0, "a small batch waits");
+        poll_cache(&mut s, 100.0 + TOUCH_SECS, &mut tx);
+        assert_eq!(
+            s.cache_cmds.last(),
+            Some(&CacheCmd::Touch(vec![(FX, rel.clone())]))
+        );
+        assert!(s.touched.is_empty());
+
+        let (utx, urx) = mpsc::channel();
+        s.usage_rx = Some(urx);
+        utx.send(CacheMsg::Usage { bytes: 5 }).unwrap();
+        assert!(!drain(&mut s), "the Library does not show the size");
+        assert_eq!(s.cache_bytes, Some(5));
+        open_settings(&mut s);
+        utx.send(CacheMsg::Usage { bytes: 9 }).unwrap();
+        assert!(drain(&mut s));
+        utx.send(CacheMsg::Usage { bytes: 9 }).unwrap();
+        assert!(!drain(&mut s), "the same size is no change");
     }
 
     #[test]

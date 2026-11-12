@@ -1,6 +1,7 @@
 //! The cache writer: one thread that owns one cache connection and does every star read and
 //! write, so SQLite never runs on the UI thread.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Once;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
@@ -39,6 +40,26 @@ pub enum CacheCmd {
     LoadColors {
         serial: u32,
     },
+    /// The thumbnails' size on disk; the reply is a `CacheMsg::Usage`.
+    Usage,
+    /// Brings the thumbnails down to 90 percent of `cap_bytes` when they take more
+    /// (`Cache::evict_to` on the cache's own thumbs folder), keeping starred files and the
+    /// `protect` keys (`(serial, path_key)`) for last; replies with a `CacheMsg::Usage`.
+    Evict {
+        cap_bytes: u64,
+        protect: Vec<(u32, String)>,
+    },
+    /// Deletes every thumbnail and the `files` and `colors` rows (stars, settings and hashes
+    /// stay); replies with a `CacheMsg::Usage`.
+    Clear,
+    /// Marks these thumbnails as just used, for the eviction order. Sent in batches.
+    Touch(Vec<(u32, PathBuf)>),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CacheMsg {
+    /// Bytes of thumbnail files in the cache.
+    Usage { bytes: u64 },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -69,6 +90,7 @@ pub struct Replies {
     pub stars: Sender<StarsMsg>,
     pub colors: Sender<ColorsMsg>,
     pub settings: Sender<SettingsMsg>,
+    pub cache: Sender<CacheMsg>,
 }
 
 pub struct CacheOps {
@@ -242,8 +264,66 @@ fn run(cache_dir: PathBuf, rx: Receiver<CacheCmd>, tx: Replies, wake: Wake) {
                 }
                 (*wake)();
             }
+            CacheCmd::Usage => {
+                if !send_usage(cache.as_ref(), &tx, &wake) {
+                    return;
+                }
+            }
+            CacheCmd::Evict { cap_bytes, protect } => {
+                if let Some(c) = cache.as_mut() {
+                    let protect: HashSet<(u32, String)> = protect.into_iter().collect();
+                    let thumbs = c.thumbs_dir();
+                    match c.evict_to(&thumbs, cap_bytes, &protect) {
+                        Ok(r) if r.removed > 0 => logging::log(format!(
+                            "dv: cache over its cap: removed {} previews, {} -> {} bytes",
+                            r.removed, r.before, r.after
+                        )),
+                        Ok(_) => {}
+                        Err(e) => logging::log(format!("dv: cache eviction failed: {e}")),
+                    }
+                }
+                if !send_usage(cache.as_ref(), &tx, &wake) {
+                    return;
+                }
+            }
+            CacheCmd::Clear => {
+                if let Some(c) = cache.as_mut() {
+                    let thumbs = c.thumbs_dir();
+                    match c.clear_thumbs(&thumbs) {
+                        Ok(r) => logging::log(format!(
+                            "dv: preview cache cleared: {} files, {} bytes",
+                            r.removed, r.before
+                        )),
+                        Err(e) => logging::log(format!("dv: could not clear the cache: {e}")),
+                    }
+                }
+                if !send_usage(cache.as_ref(), &tx, &wake) {
+                    return;
+                }
+            }
+            CacheCmd::Touch(keys) => {
+                if let Some(c) = cache.as_mut()
+                    && let Err(e) = c.touch(&keys)
+                {
+                    TOUCH_FAILED.call_once(|| {
+                        logging::log(format!("dv: could not record preview use: {e}"))
+                    });
+                }
+            }
         }
     }
+}
+
+static TOUCH_FAILED: Once = Once::new();
+
+/// Sends the thumbnails' size; false when the state is gone.
+fn send_usage(cache: Option<&Cache>, tx: &Replies, wake: &Wake) -> bool {
+    let bytes = cache.map_or(0, Cache::thumbs_bytes);
+    if tx.cache.send(CacheMsg::Usage { bytes }).is_err() {
+        return false;
+    }
+    (**wake)();
+    true
 }
 
 /// `[{ "serial": N, "path": "..." }, ...]`, pretty, with JSON string escaping (paths hold
@@ -320,11 +400,62 @@ mod tests {
                 stars,
                 colors,
                 settings,
+                cache: mpsc::channel().0,
             },
             srx,
             crx,
             trx,
         )
+    }
+
+    #[test]
+    fn usage_evict_touch_and_clear_run_on_the_cache_thread() {
+        let dir = tempfile::tempdir().unwrap();
+        let t = std::time::UNIX_EPOCH + Duration::from_secs(5);
+        let rels: Vec<PathBuf> = (0..4).map(|i| PathBuf::from(format!("f{i}.jpg"))).collect();
+        {
+            let mut c = Cache::open(dir.path()).unwrap();
+            for rel in &rels {
+                let key = dv_cache::FileKey {
+                    serial: 7,
+                    rel_path: rel,
+                    size: 1,
+                    modified: t,
+                };
+                let thumb = dv_preview::Thumb {
+                    width: 1,
+                    height: 1,
+                    jpeg: vec![0u8; 100],
+                };
+                c.store(&key, &thumb).unwrap();
+                // Distinct store times, oldest first.
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            c.set_star(7, &rels[3], true).unwrap();
+        }
+        let (r, _s, _c, _t) = replies();
+        let (cache, urx) = mpsc::channel();
+        let ops = CacheOps::start(
+            dir.path().to_path_buf(),
+            Replies { cache, ..r },
+            Arc::new(|| {}),
+        );
+        let usage = || urx.recv_timeout(Duration::from_secs(10)).unwrap();
+        ops.send(CacheCmd::Usage);
+        assert_eq!(usage(), CacheMsg::Usage { bytes: 400 });
+        // f0 is the oldest, but it was just shown; f3 is starred; f2 is a pick.
+        ops.send(CacheCmd::Touch(vec![(7, rels[0].clone())]));
+        ops.send(CacheCmd::Evict {
+            cap_bytes: 250,
+            protect: vec![(7, dv_cache::path_key(&rels[2]))],
+        });
+        assert_eq!(usage(), CacheMsg::Usage { bytes: 200 });
+        ops.send(CacheCmd::Clear);
+        assert_eq!(usage(), CacheMsg::Usage { bytes: 0 });
+        ops.shutdown();
+        let c = Cache::open(dir.path()).unwrap();
+        assert_eq!(c.count(7).unwrap(), (0, 0));
+        assert_eq!(c.stars_for(7).unwrap(), vec![rels[3].clone()]);
     }
 
     fn wait_for(what: &str, mut ready: impl FnMut() -> bool) {
@@ -489,6 +620,7 @@ mod tests {
                 stars: tx,
                 colors: ctx,
                 settings: mpsc::channel().0,
+                cache: mpsc::channel().0,
             },
             Arc::new(|| {}),
         );
@@ -555,6 +687,7 @@ mod tests {
                 stars: tx,
                 colors: ctx,
                 settings: mpsc::channel().0,
+                cache: mpsc::channel().0,
             },
             Arc::new(|| {}),
         );

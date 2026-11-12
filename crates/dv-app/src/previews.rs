@@ -105,6 +105,8 @@ struct Queues {
     picks_started: Option<Instant>,
     /// Picks jobs submitted and not yet finished, per drive serial.
     picks_open: HashMap<u32, usize>,
+    /// Rest jobs queued and not yet taken by a worker, per drive serial.
+    rest_open: HashMap<u32, usize>,
     paused: bool,
     stop: bool,
 }
@@ -163,6 +165,7 @@ impl Pipeline {
                 picks_done: 0,
                 picks_started: None,
                 picks_open: HashMap::new(),
+                rest_open: HashMap::new(),
                 paused: false,
                 stop: false,
             }),
@@ -235,6 +238,11 @@ impl Pipeline {
                     .get(&r.serial)
                     .is_some_and(|set| set.contains(&r.entry.rel_path))
             });
+            for (serial, set) in &promoted {
+                if let Some(open) = q.rest_open.get_mut(serial) {
+                    *open = open.saturating_sub(set.len());
+                }
+            }
         }
         match tier {
             Tier::Demand => {
@@ -252,7 +260,12 @@ impl Pipeline {
                 }
                 q.picks.extend(fresh);
             }
-            Tier::Rest => q.rest.extend(fresh),
+            Tier::Rest => {
+                for j in &fresh {
+                    *q.rest_open.entry(j.serial).or_default() += 1;
+                }
+                q.rest.extend(fresh);
+            }
         }
         drop(q);
         self.shared.ready.notify_all();
@@ -272,6 +285,12 @@ impl Pipeline {
         (demand, q.picks_open.get(&serial).copied().unwrap_or(0))
     }
 
+    /// Rest jobs for one drive still queued (not yet taken by a worker).
+    pub fn rest_pending_for(&self, serial: u32) -> usize {
+        let q = self.shared.queues.lock().unwrap();
+        q.rest_open.get(&serial).copied().unwrap_or(0)
+    }
+
     /// Drops every queued job for `serial`. Running jobs finish; their results arrive and the
     /// state layer decides what to do with them.
     pub fn cancel(&self, serial: u32) {
@@ -285,6 +304,7 @@ impl Pipeline {
             *open = open.saturating_sub(removed_picks);
         }
         q.rest.retain(|j| j.serial != serial);
+        q.rest_open.remove(&serial);
         q.queued.retain(|(s, _), _| *s != serial);
         if q.picks_submitted == q.picks_done {
             q.picks_submitted = 0;
@@ -371,6 +391,11 @@ fn take_job(q: &mut Queues, takes_video: bool) -> Option<(Tier, PreviewJob)> {
     let found = take_from_queues(q, takes_video)?;
     q.queued
         .remove(&(found.1.serial, found.1.entry.rel_path.clone()));
+    if found.0 == Tier::Rest
+        && let Some(open) = q.rest_open.get_mut(&found.1.serial)
+    {
+        *open = open.saturating_sub(1);
+    }
     Some(found)
 }
 
@@ -1144,6 +1169,7 @@ mod tests {
             picks_done: 0,
             picks_started: None,
             picks_open: HashMap::new(),
+            rest_open: HashMap::new(),
             paused: false,
             stop: false,
         };
@@ -1296,11 +1322,14 @@ mod tests {
             Tier::Rest,
             vec![job(drive.path(), "r.jpg", FileKind::Photo)],
         );
+        let serial = job(drive.path(), "r.jpg", FileKind::Photo).serial;
+        assert_eq!(pipe.rest_pending_for(serial), 1);
         pipe.submit(
             Tier::Picks,
             vec![job(drive.path(), "r.jpg", FileKind::Photo)],
         );
         assert_eq!(pipe.pending(), (0, 1, 0), "moved from rest to picks");
+        assert_eq!(pipe.rest_pending_for(serial), 0, "promoted out of rest");
         // A second Picks or a Rest submit of the same file is skipped.
         pipe.submit(
             Tier::Picks,

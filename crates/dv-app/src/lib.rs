@@ -42,6 +42,7 @@ pub fn spec() -> AppSpec<State> {
             ("fixture-project", fixture_project),
             ("fixture-storage", fixture_storage),
             ("fixture-colors", fixture_colors_scene),
+            ("fixture-settings", fixture_settings),
         ],
         ..AppSpec::new("DriveViewer", (1440.0, 900.0), State::default, view)
     }
@@ -110,7 +111,7 @@ pub fn on_open_url(_s: &mut State, url: &str, tx: &mut Tx) {
     }
 }
 
-/// Escape leaves a project, the Starred, Colors or Storage screen for the Library.
+/// Escape leaves a project, the Starred, Colors, Storage or Settings screen for the Library.
 pub fn on_key(s: &mut State, ev: &KeyEvent, _tx: &mut Tx) -> bool {
     if ev.key == Key::Escape && s.view != View::Library {
         go_library(s);
@@ -157,6 +158,17 @@ pub fn fixture_colors_scene(s: &mut State) {
     // Tolerance segment 3: tight enough that the twelve synthetic photos split by hue.
     s.color_query.tolerance = 0.12;
     open_colors(s);
+}
+
+/// The fixture on the Settings screen with a measured cache and a stable cache path.
+/// `--scene fixture-settings` draws it.
+pub fn fixture_settings(s: &mut State) {
+    fixture(s);
+    s.cache_location = Some(std::path::PathBuf::from(
+        "C:\\Users\\you\\AppData\\Local\\DriveViewer",
+    ));
+    state::open_settings(s);
+    s.cache_bytes = Some(2_318_000_000);
 }
 
 #[cfg(test)]

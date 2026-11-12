@@ -6,6 +6,7 @@ pub mod colors;
 pub mod library;
 pub mod project;
 pub mod rail;
+pub mod settings;
 pub mod starred;
 pub mod storage;
 
@@ -77,6 +78,7 @@ fn screen(s: &State) -> El {
         View::Starred => scrolled(starred::starred(s)),
         View::Colors => scrolled(colors::colors(s)),
         View::Storage { .. } => scrolled(storage::storage(s)),
+        View::Settings => scrolled(settings::settings(s)),
         View::Library => scrolled(library::library(s)),
     };
     // The collage tray stays under the screen, outside its scroll.

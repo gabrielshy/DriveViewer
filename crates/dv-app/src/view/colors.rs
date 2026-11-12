@@ -470,7 +470,7 @@ pub fn tray_shows(s: &State) -> bool {
     match s.view {
         View::Colors => true,
         View::Project { .. } | View::Starred => !s.collage.is_empty(),
-        View::Library | View::Storage { .. } => false,
+        View::Library | View::Storage { .. } | View::Settings => false,
     }
 }
 
