@@ -7,6 +7,7 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread::JoinHandle;
 
 use dv_cache::Cache;
+use dv_preview::{ColorSlot, SLOTS};
 use dv_scan::Wake;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -18,6 +19,8 @@ pub enum CacheCmd {
     },
     /// `seq` comes back in the reply, so the state can drop a reply a newer load supersedes.
     LoadStars { serial: u32, seq: u64 },
+    /// Every cached color row of one drive; the reply is a `ColorsMsg::Loaded`.
+    LoadColors { serial: u32 },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -30,6 +33,22 @@ pub enum StarsMsg {
     },
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub enum ColorsMsg {
+    /// Every cached color row of one drive, keyed by `dv_cache::path_key` (lowercase); the
+    /// state keeps the rows whose key matches a file in its current tree.
+    Loaded {
+        serial: u32,
+        rows: Vec<(PathBuf, [ColorSlot; SLOTS])>,
+    },
+}
+
+/// Where the cache thread sends its replies.
+pub struct Replies {
+    pub stars: Sender<StarsMsg>,
+    pub colors: Sender<ColorsMsg>,
+}
+
 pub struct CacheOps {
     /// `None` only during `shutdown`/`drop`: dropping the sender ends the thread's loop.
     tx: Option<Sender<CacheCmd>>,
@@ -38,7 +57,7 @@ pub struct CacheOps {
 
 impl CacheOps {
     /// Starts the `dv-cache-ops` thread. Returns at once: the thread opens the cache itself.
-    pub fn start(cache_dir: PathBuf, tx: Sender<StarsMsg>, wake: Wake) -> CacheOps {
+    pub fn start(cache_dir: PathBuf, tx: Replies, wake: Wake) -> CacheOps {
         let (ctx, crx) = mpsc::channel::<CacheCmd>();
         let thread = std::thread::Builder::new()
             .name("dv-cache-ops".into())
@@ -77,8 +96,9 @@ impl Drop for CacheOps {
 static OPEN_FAILED: Once = Once::new();
 static WRITE_FAILED: Once = Once::new();
 static READ_FAILED: Once = Once::new();
+static COLORS_FAILED: Once = Once::new();
 
-fn run(cache_dir: PathBuf, rx: Receiver<CacheCmd>, tx: Sender<StarsMsg>, wake: Wake) {
+fn run(cache_dir: PathBuf, rx: Receiver<CacheCmd>, tx: Replies, wake: Wake) {
     let mut cache = match Cache::open(&cache_dir) {
         Ok(c) => Some(c),
         Err(e) => {
@@ -110,7 +130,25 @@ fn run(cache_dir: PathBuf, rx: Receiver<CacheCmd>, tx: Sender<StarsMsg>, wake: W
                     }
                     None => Vec::new(),
                 };
-                if tx.send(StarsMsg::Loaded { serial, seq, stars }).is_err() {
+                if tx
+                    .stars
+                    .send(StarsMsg::Loaded { serial, seq, stars })
+                    .is_err()
+                {
+                    return;
+                }
+                (*wake)();
+            }
+            CacheCmd::LoadColors { serial } => {
+                let rows = match cache.as_ref().map(|c| c.colors_for_drive(serial)) {
+                    Some(Ok(rows)) => rows,
+                    Some(Err(e)) => {
+                        COLORS_FAILED.call_once(|| eprintln!("dv: could not load colors: {e}"));
+                        Vec::new()
+                    }
+                    None => Vec::new(),
+                };
+                if tx.colors.send(ColorsMsg::Loaded { serial, rows }).is_err() {
                     return;
                 }
                 (*wake)();
@@ -139,7 +177,15 @@ mod tests {
     fn set_star_then_load_stars_round_trips() {
         let dir = tempfile::tempdir().unwrap();
         let (tx, rx) = mpsc::channel();
-        let ops = CacheOps::start(dir.path().to_path_buf(), tx, Arc::new(|| {}));
+        let (ctx, _crx) = mpsc::channel();
+        let ops = CacheOps::start(
+            dir.path().to_path_buf(),
+            Replies {
+                stars: tx,
+                colors: ctx,
+            },
+            Arc::new(|| {}),
+        );
         let a = PathBuf::from(r"Trip\Day\A.JPG");
         let b = PathBuf::from(r"Trip\Day\b.jpg");
         ops.send(CacheCmd::SetStar {
@@ -179,5 +225,50 @@ mod tests {
         // A fresh connection sees the write.
         let cache = Cache::open(dir.path()).unwrap();
         assert_eq!(cache.stars_for(7).unwrap(), vec![a]);
+    }
+
+    #[test]
+    fn load_colors_returns_the_drives_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let slots = [ColorSlot {
+            l: 0.5,
+            a: 0.1,
+            b: -0.1,
+            weight: 0.2,
+        }; SLOTS];
+        let t = std::time::UNIX_EPOCH + Duration::from_secs(5);
+        Cache::open(dir.path())
+            .unwrap()
+            .colors_store(7, std::path::Path::new(r"Trip\A.JPG"), 3, t, &slots)
+            .unwrap();
+        let (tx, _rx) = mpsc::channel();
+        let (ctx, crx) = mpsc::channel();
+        let ops = CacheOps::start(
+            dir.path().to_path_buf(),
+            Replies {
+                stars: tx,
+                colors: ctx,
+            },
+            Arc::new(|| {}),
+        );
+        ops.send(CacheCmd::LoadColors { serial: 7 });
+        ops.send(CacheCmd::LoadColors { serial: 8 });
+        let got = crx.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert_eq!(
+            got,
+            ColorsMsg::Loaded {
+                serial: 7,
+                rows: vec![(PathBuf::from(r"trip\a.jpg"), slots)]
+            }
+        );
+        let got = crx.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert_eq!(
+            got,
+            ColorsMsg::Loaded {
+                serial: 8,
+                rows: vec![]
+            }
+        );
+        ops.shutdown();
     }
 }

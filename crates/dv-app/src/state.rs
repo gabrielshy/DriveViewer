@@ -12,7 +12,8 @@ use dv_scan::{
 };
 use rune::{Image, ImageCache, Tx, Waker};
 
-use crate::cache_ops::{CacheCmd, CacheOps, StarsMsg};
+use crate::cache_ops::{CacheCmd, CacheOps, ColorsMsg, Replies, StarsMsg};
+use crate::colors::{self, ColorIndex};
 use crate::info::{self, InfoMsg};
 use crate::previews::{Pipeline, PreviewJob, PreviewMsg, Tier};
 use crate::project::{ProjectModel, View, carry_shown, group_files, shot_range, show_more};
@@ -143,6 +144,27 @@ pub struct State {
     /// Test-only: every cache command `State` meant to send, in order, cache thread or not.
     #[cfg(test)]
     pub(crate) cache_cmds: Vec<CacheCmd>,
+    /// Every previewed file's dominant colors, on every drive seen this session. A removed
+    /// drive's entries stay (greyed but searchable); its next scan `Done` replaces them.
+    pub color_index: ColorIndex,
+    /// The index's palette, darkest first, recomputed on a worker thread (`maybe_palette`).
+    pub palette: Vec<[f32; 3]>,
+    /// The index changed since the Colors view last looked; that view clears it.
+    pub colors_dirty: bool,
+    /// Cached color rows per drive, sent by the cache thread after a scan's `Done`.
+    crx: Option<Receiver<ColorsMsg>>,
+    /// Palette worker replies; `palette_tx` is `None` in tests that never ran `setup`.
+    palette_rx: Option<Receiver<Vec<[f32; 3]>>>,
+    palette_tx: Option<Sender<Vec<[f32; 3]>>>,
+    /// A palette worker is running; no second one starts meanwhile.
+    palette_running: bool,
+    /// The index changed since the last palette run started.
+    palette_stale: bool,
+    /// Index size and `poll` clock (seconds) when the last palette run started.
+    palette_len: usize,
+    palette_at: Option<f64>,
+    /// Colors inserted this session, for the `DV_TIMING` line every 5,000.
+    color_inserts: usize,
 }
 
 impl State {
@@ -223,7 +245,19 @@ pub fn setup(s: &mut State, wake: Waker) {
         htx,
         wake.clone(),
     ));
-    s.cache_ops = Some(CacheOps::start(cache_dir, stx, wake.clone()));
+    let (ctx, crx) = mpsc::channel::<ColorsMsg>();
+    s.crx = Some(crx);
+    let (pal_tx, pal_rx) = mpsc::channel::<Vec<[f32; 3]>>();
+    s.palette_tx = Some(pal_tx);
+    s.palette_rx = Some(pal_rx);
+    s.cache_ops = Some(CacheOps::start(
+        cache_dir,
+        Replies {
+            stars: stx,
+            colors: ctx,
+        },
+        wake.clone(),
+    ));
     let (itx, irx) = mpsc::channel::<InfoMsg>();
     s.itx = Some(itx);
     s.irx = Some(irx);
@@ -405,6 +439,7 @@ pub fn apply_gen(s: &mut State, serial: u32, generation: u32, msg: ScanMsg) -> b
         ScanMsg::Failed(e) => view.status = ScanStatus::Failed(e),
     }
     if plan {
+        load_colors(s, serial);
         resolve_starred(s);
         plan_previews(s, serial);
         rebuild_storage(s, serial);
@@ -672,6 +707,123 @@ fn load_stars(s: &mut State, serial: u32) {
     let seq = *seq;
     s.stars_inflight.insert(serial, seq);
     send_cache(s, CacheCmd::LoadStars { serial, seq });
+}
+
+/// After a scan's `Done`: the drive's old color entries go (files may have changed or gone)
+/// and the cache thread is asked for its rows, which `apply_colors` seeds for the new tree.
+fn load_colors(s: &mut State, serial: u32) {
+    let before = s.color_index.len();
+    s.color_index.remove_drive(serial);
+    if s.color_index.len() != before {
+        s.colors_dirty = true;
+        s.palette_stale = true;
+    }
+    send_cache(s, CacheCmd::LoadColors { serial });
+}
+
+/// Counts one color insert; under `DV_TIMING` logs the index size every 5,000.
+fn note_color_insert(s: &mut State) {
+    s.color_inserts += 1;
+    s.colors_dirty = true;
+    s.palette_stale = true;
+    if s.color_inserts.is_multiple_of(5_000) && std::env::var_os("DV_TIMING").is_some() {
+        eprintln!("dv: color index {} entries", s.color_index.len());
+    }
+}
+
+/// Cached colors for a drive: each row whose key matches a file in the drive's current tree is
+/// inserted under the tree's own path, unless the pipeline already delivered that file's colors
+/// (those are as new or newer). Rows for files no longer in the tree are ignored. Never true:
+/// nothing on screen shows the index yet.
+pub fn apply_colors(s: &mut State, m: ColorsMsg) -> bool {
+    let ColorsMsg::Loaded { serial, rows } = m;
+    if rows.is_empty() {
+        return false;
+    }
+    let Some(tree) = s
+        .drives
+        .iter()
+        .find(|d| d.drive.serial == serial)
+        .and_then(|d| d.tree.as_ref())
+    else {
+        return false;
+    };
+    let mut by_key: HashMap<String, [dv_preview::ColorSlot; dv_preview::SLOTS]> = rows
+        .into_iter()
+        .map(|(k, c)| (k.to_string_lossy().into_owned(), c))
+        .collect();
+    let files = tree
+        .buckets
+        .iter()
+        .flat_map(|b| {
+            b.projects
+                .iter()
+                .flat_map(|p| p.files.iter())
+                .chain(b.loose_files.iter())
+        })
+        .chain(tree.loose_files.iter());
+    let mut found: Vec<(PathBuf, [dv_preview::ColorSlot; dv_preview::SLOTS])> = Vec::new();
+    for f in files {
+        if by_key.is_empty() {
+            break;
+        }
+        if let Some(c) = by_key.remove(&path_key(&f.rel_path)) {
+            found.push((f.rel_path.clone(), c));
+        }
+    }
+    for (rel, c) in found {
+        if s.color_index.contains(serial, &rel) {
+            continue;
+        }
+        s.color_index.insert(serial, rel, c);
+        note_color_insert(s);
+    }
+    false
+}
+
+/// True when the palette should be recomputed: the index changed since the last run, and
+/// either the preview queues are empty or it grew by more than 500 entries with at least 10 s
+/// (of `poll` clock) since the last run.
+fn palette_due(
+    stale: bool,
+    len: usize,
+    last_len: usize,
+    last_at: Option<f64>,
+    now: f64,
+    queues_empty: bool,
+) -> bool {
+    if !stale || len == 0 {
+        return false;
+    }
+    queues_empty || (len > last_len + 500 && last_at.is_none_or(|t| now - t >= 10.0))
+}
+
+/// No preview job is queued (running jobs may still finish).
+fn preview_queues_empty(s: &State) -> bool {
+    s.pipeline.as_ref().is_none_or(|p| p.pending() == (0, 0, 0))
+}
+
+/// Starts a palette worker when `palette_due`; one at a time.
+fn maybe_palette(s: &mut State, now: f64) {
+    if s.palette_running || !s.palette_stale {
+        return;
+    }
+    let (Some(tx), Some(wake)) = (s.palette_tx.clone(), s.wake.clone()) else {
+        return;
+    };
+    let empty = preview_queues_empty(s);
+    let len = s.color_index.len();
+    if !palette_due(true, len, s.palette_len, s.palette_at, now, empty) {
+        return;
+    }
+    if empty && std::env::var_os("DV_TIMING").is_some() {
+        eprintln!("dv: color index {len} entries");
+    }
+    s.palette_running = true;
+    s.palette_stale = false;
+    s.palette_len = len;
+    s.palette_at = Some(now);
+    colors::spawn_palette(s.color_index.slots_snapshot(), tx, wake);
 }
 
 /// The project's starred files in the tree's own case, for `contact_sheet_picks`.
@@ -1476,9 +1628,11 @@ fn evict_demand(s: &mut State) {
 }
 
 /// Before every frame. Drains every waiting message, then starts any hashing that was waiting
-/// for the previews; true when visible state changed.
-pub fn poll(s: &mut State, _now: f64, _tx: &mut Tx) -> bool {
+/// for the previews and, when due, a palette run (`now` is seconds since start); true when
+/// visible state changed.
+pub fn poll(s: &mut State, now: f64, _tx: &mut Tx) -> bool {
     let changed = drain(s);
+    maybe_palette(s, now);
     start_waiting_hashing(s) | changed
 }
 
@@ -1514,11 +1668,22 @@ fn drain(s: &mut State) -> bool {
             changed |= apply_info(s, m);
         }
     }
+    if let Some(crx) = s.crx.as_ref() {
+        let pending: Vec<ColorsMsg> = crx.try_iter().collect();
+        for m in pending {
+            changed |= apply_colors(s, m);
+        }
+    }
     if let Some(prx) = s.prx.as_ref() {
         let pending: Vec<PreviewMsg> = prx.try_iter().collect();
         for m in pending {
             changed |= apply_preview(s, m);
         }
+    }
+    if let Some(palette) = s.palette_rx.as_ref().and_then(|r| r.try_iter().last()) {
+        // Nothing shows the palette until the Colors view exists: not a visible change.
+        s.palette = palette;
+        s.palette_running = false;
     }
     changed
 }
@@ -1548,6 +1713,13 @@ fn apply_preview(s: &mut State, m: PreviewMsg) -> bool {
             t0.elapsed().as_millis(),
             m.rel_path.display()
         );
+    }
+    if let Some(c) = m.colors
+        && s.drives.iter().any(|d| d.drive.serial == m.serial)
+    {
+        // Not a visible change by itself: no screen shows the index yet.
+        s.color_index.insert(m.serial, m.rel_path.clone(), c);
+        note_color_insert(s);
     }
     let key = (m.serial, m.rel_path);
     if !s.thumbs.contains_key(&key) {
@@ -2099,6 +2271,7 @@ mod tests {
             rel_path: PathBuf::from("x.jpg"),
             tier: Tier::Rest,
             result: Err("nope".into()),
+            colors: None,
         })
         .unwrap();
         assert!(
@@ -2114,7 +2287,108 @@ mod tests {
             rel_path: PathBuf::from(rel),
             tier,
             result,
+            colors: None,
         }
+    }
+
+    fn slots(l: f32) -> [dv_preview::ColorSlot; dv_preview::SLOTS] {
+        std::array::from_fn(|i| dv_preview::ColorSlot {
+            l,
+            a: 0.01 * i as f32,
+            b: 0.0,
+            weight: 0.2,
+        })
+    }
+
+    #[test]
+    fn loaded_colors_seed_only_files_in_the_tree_under_their_tree_case() {
+        let mut s = State::default();
+        fixture(&mut s);
+        let a = PathBuf::from("Gym\\Gym Edit Footage\\Gym Edit Footage-1.jpg");
+        let b = PathBuf::from("Gym\\Gym Edit Footage\\Gym Edit Footage-2.jpg");
+        let rows = vec![
+            (PathBuf::from(path_key(&a)), slots(0.1)),
+            (PathBuf::from(path_key(&b)), slots(0.2)),
+            (PathBuf::from("gym\\gone.jpg"), slots(0.3)),
+        ];
+        // The pipeline already delivered b: its fresher colors stay.
+        let mut fresh_b = msg("x", Tier::Rest, Ok(None));
+        fresh_b.serial = 0xF00D_CAFE;
+        fresh_b.rel_path = b.clone();
+        fresh_b.colors = Some(slots(0.8));
+        assert!(
+            !apply_preview(&mut s, fresh_b),
+            "colors alone redraw nothing"
+        );
+        assert!(s.colors_dirty);
+        assert!(!apply_colors(
+            &mut s,
+            ColorsMsg::Loaded {
+                serial: 0xF00D_CAFE,
+                rows: rows.clone()
+            }
+        ));
+        assert_eq!(s.color_index.get(0xF00D_CAFE, &a), Some(&slots(0.1)));
+        assert_eq!(s.color_index.get(0xF00D_CAFE, &b), Some(&slots(0.8)));
+        assert!(
+            !s.color_index
+                .contains(0xF00D_CAFE, Path::new("Gym\\gone.jpg"))
+        );
+        assert!(
+            s.color_index.iter().any(|(_, p, _)| *p == a),
+            "inserted under the tree's own case"
+        );
+        // An unknown drive seeds nothing.
+        apply_colors(&mut s, ColorsMsg::Loaded { serial: 5, rows });
+        assert!(!s.color_index.iter().any(|e| e.0 == 5));
+    }
+
+    #[test]
+    fn done_replaces_a_drives_colors_and_asks_the_cache_removal_keeps_them() {
+        let mut s = State::default();
+        fixture(&mut s);
+        let serial = 0xF00D_CAFE;
+        let a = PathBuf::from("Gym\\Gym Edit Footage\\Gym Edit Footage-1.jpg");
+        let mut m = msg("x", Tier::Rest, Ok(None));
+        m.serial = serial;
+        m.rel_path = a.clone();
+        m.colors = Some(slots(0.4));
+        apply_preview(&mut s, m);
+        assert_eq!(s.color_index.len(), 1);
+        assert!(apply_drive(&mut s, DriveEvent::Removed(serial)));
+        assert_eq!(s.color_index.len(), 1, "a removed drive stays searchable");
+        let tree = s.drives[0].tree.clone().unwrap();
+        s.drives[0].status = ScanStatus::Scanning;
+        assert!(apply(&mut s, serial, ScanMsg::Done(tree)));
+        assert!(
+            s.color_index.is_empty(),
+            "Done replaces the drive's entries"
+        );
+        assert!(
+            s.cache_cmds.contains(&CacheCmd::LoadColors { serial }),
+            "{:?}",
+            s.cache_cmds
+        );
+    }
+
+    #[test]
+    fn palette_is_due_when_idle_or_after_growth_and_ten_seconds() {
+        assert!(!palette_due(false, 900, 0, None, 0.0, true), "not stale");
+        assert!(!palette_due(true, 0, 0, None, 0.0, true), "empty index");
+        assert!(
+            palette_due(true, 3, 0, Some(1.0), 1.5, true),
+            "queues empty"
+        );
+        assert!(!palette_due(true, 400, 0, None, 0.0, false), "small growth");
+        assert!(
+            palette_due(true, 501, 0, None, 0.0, false),
+            "first big growth"
+        );
+        assert!(
+            !palette_due(true, 1600, 1000, Some(5.0), 14.0, false),
+            "too soon"
+        );
+        assert!(palette_due(true, 1600, 1000, Some(5.0), 15.0, false));
     }
 
     #[test]
