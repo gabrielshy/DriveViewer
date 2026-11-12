@@ -1,6 +1,7 @@
 //! Turns a photo on a drive into a small thumbnail with as little IO as possible.
 
 pub mod arw;
+pub mod color;
 pub(crate) mod exif;
 pub mod video;
 
@@ -44,6 +45,7 @@ impl From<std::io::Error> for PreviewError {
 
 pub mod thumb;
 
+pub use color::{ColorSlot, SLOTS, dominant_colors};
 pub use exif::CameraInfo;
 pub use thumb::{THUMB_LONG_EDGE, THUMB_QUALITY, TILE_LONG_EDGE, Thumb};
 
