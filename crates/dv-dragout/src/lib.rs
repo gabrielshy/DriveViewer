@@ -118,6 +118,9 @@ fn run_drag(paths: &[PathBuf], ui_thread: u32) -> DragOutcome {
     trace(&format!(
         "drag thread {me}, ui thread {ui_thread}, attached {attached}"
     ));
+    for p in paths {
+        trace(&format!("path {}", p.display()));
+    }
 
     let data: IDataObject = data_object::DataObject::new(hdrop_bytes(paths)).into();
     let source: IDropSource = drop_source::DropSource::default().into();
