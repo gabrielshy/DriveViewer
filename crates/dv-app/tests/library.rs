@@ -101,6 +101,8 @@ fn a_drive_with_no_project_folders_says_so() {
             root: std::path::PathBuf::from("E:\\"),
             buckets: vec![],
             loose: Stats::default(),
+            loose_files: Vec::new(),
+            empty_dirs: Vec::new(),
         }),
         progress: Progress::default(),
         status: ScanStatus::Done,

@@ -1,11 +1,12 @@
 //! The window: a 40 pt title band, the rail, and the content area with the Library, a
-//! project or the Starred screen.
+//! project, the Starred screen or the Storage screen.
 
 pub mod card;
 pub mod library;
 pub mod project;
 pub mod rail;
 pub mod starred;
+pub mod storage;
 
 use rune::{Color, Cx, El, ScrollSpec, col, row, text};
 
@@ -68,8 +69,12 @@ fn screen(s: &State) -> El {
         .min_h(0.0)
     };
     match &s.view {
-        View::Project { .. } if s.project.is_some() => project::project(s),
+        View::Project { .. } => match s.project {
+            Some(_) => project::project(s),
+            None => scrolled(library::library(s)),
+        },
         View::Starred => scrolled(starred::starred(s)),
-        _ => scrolled(library::library(s)),
+        View::Storage { .. } => scrolled(storage::storage(s)),
+        View::Library => scrolled(library::library(s)),
     }
 }

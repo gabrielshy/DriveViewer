@@ -39,6 +39,15 @@ accept:
 accept-project:
     powershell -ExecutionPolicy Bypass -File tests/acceptance/project-stars.ps1
 
+# Storage screen on the real drive (F:): overlap rows, Reclaim, Compare, tier-2 hashing time.
+# Exits 2 when F: is not attached.
+accept-storage:
+    powershell -ExecutionPolicy Bypass -File tests/acceptance/storage.ps1
+
+# The same flow on a generated stand-in drive (subst to Q..Z); cleans up after itself.
+accept-storage-standin:
+    powershell -ExecutionPolicy Bypass -File tests/acceptance/storage.ps1 -StandIn
+
 # The same checks on a generated stand-in drive (12 JPEGs in a temp folder, subst to Q..Z).
 # About four minutes; removes the subst, the folder and the test stars when done.
 accept-project-standin:

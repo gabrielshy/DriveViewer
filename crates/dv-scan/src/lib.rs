@@ -1,10 +1,15 @@
 //! Walks a drive into a tree of buckets and projects. No UI, no Windows API.
 
+pub mod analyze;
 pub mod date;
 pub mod kind;
 pub mod picks;
 pub mod tree;
 
+pub use analyze::{
+    Compare, DUMP_BUCKET, DumpDay, DupGroup, Housekeeping, Overlap, compare, dump_days,
+    dump_overlap, hash_candidates, housekeeping, name_size_groups,
+};
 pub use date::{Date, date_in_name};
 pub use kind::{FileKind, kind_of};
 pub use picks::{PICKS, contact_sheet_picks};

@@ -21,6 +21,10 @@ pub enum View {
         path: PathBuf,
     },
     Starred,
+    /// The Storage screen for the drive with `serial`.
+    Storage {
+        serial: u32,
+    },
 }
 
 /// One folder of a project (or the files at its root), in display order.

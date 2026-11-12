@@ -1,0 +1,13 @@
+[package]
+name = "dv-dupes"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+dv-scan = { path = "../dv-scan" }
+dv-cache = { path = "../dv-cache" }
+blake3 = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
