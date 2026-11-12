@@ -347,7 +347,7 @@ pub fn setup(s: &mut State, wake: Waker) {
     }
     let (dtx, drx) = mpsc::channel::<DriveEvent>();
     s.drx = Some(drx);
-    s.watcher = Some(dv_drives::watch(Duration::from_secs(2), initial, dtx, wake));
+    s.watcher = Some(dv_drives::watch_events(initial, dtx, wake));
 }
 
 /// Starts a scan of `root` for the drive with `serial`, whose view is already `Scanning`. A

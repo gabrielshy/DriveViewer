@@ -2,11 +2,13 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::Sender;
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
+#[cfg(windows)]
+mod device_window;
 #[cfg(windows)]
 mod windows;
 
@@ -92,19 +94,165 @@ pub fn diff(before: &[Drive], after: &[Drive]) -> Vec<DriveEvent> {
     events
 }
 
-/// Keeps the watcher thread running; stop it with [`WatchHandle::stop`]. Dropping the handle
-/// asks the thread to stop without waiting for it.
+/// What a `WM_DEVICECHANGE` notice means for the volume list.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DeviceNotice {
+    VolumeArrived,
+    VolumeRemoved,
+}
+
+// dbt.h values, kept here so the parser stays pure and testable on every platform.
+const DBT_DEVICEARRIVAL: usize = 0x8000;
+const DBT_DEVICEREMOVECOMPLETE: usize = 0x8004;
+const DBT_DEVTYP_VOLUME: u32 = 2;
+const DBT_DEVTYP_DEVICEINTERFACE: u32 = 5;
+
+/// Maps a `WM_DEVICECHANGE` `wParam` and the `dbch_devicetype` of its `DEV_BROADCAST_HDR` to a
+/// notice worth re-reading the volume list for. Volume broadcasts (type 2, sent by Windows and by
+/// `DefineDosDevice`/`subst` to top-level windows) and volume-interface notices (type 5, which
+/// the watcher registers for with `GUID_DEVINTERFACE_VOLUME`) both count.
+pub fn parse_device_notice(wparam: usize, devicetype: u32) -> Option<DeviceNotice> {
+    if devicetype != DBT_DEVTYP_VOLUME && devicetype != DBT_DEVTYP_DEVICEINTERFACE {
+        return None;
+    }
+    match wparam {
+        DBT_DEVICEARRIVAL => Some(DeviceNotice::VolumeArrived),
+        DBT_DEVICEREMOVECOMPLETE => Some(DeviceNotice::VolumeRemoved),
+        _ => None,
+    }
+}
+
+/// `true` for the `wParam` values whose `lParam` points at a `DEV_BROADCAST_HDR`.
+pub(crate) fn notice_has_header(wparam: usize) -> bool {
+    wparam == DBT_DEVICEARRIVAL || wparam == DBT_DEVICEREMOVECOMPLETE
+}
+
+/// Milliseconds after a device notice at which the volume list is read again: at once, then
+/// twice more because a volume mounts (and gets its letter) a moment after the notice. A burst of
+/// notices restarts the delayed reads instead of stacking them.
+pub const SETTLE_SCHEDULE_MS: [u32; 3] = [0, 300, 1_000];
+
+/// The safety poll of the event watcher, for volume changes that send no device message.
+pub const SAFETY_POLL: Duration = Duration::from_secs(5);
+
+/// The poll interval when the device window could not be created.
+const FALLBACK_POLL: Duration = Duration::from_secs(2);
+
+/// How long stopping waits for the watcher thread before leaving it detached.
+const STOP_WAIT: Duration = Duration::from_secs(2);
+
+/// What made the watcher read the volume list, for the `DV_TIMING` line.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Via {
+    DeviceMessage,
+    Poll,
+}
+
+impl Via {
+    fn label(self) -> &'static str {
+        match self {
+            Via::DeviceMessage => "device message",
+            Via::Poll => "poll",
+        }
+    }
+}
+
+/// The one place the volume list is re-read and diffed, shared by the device messages, the
+/// delayed re-reads and the polls, so a change is reported exactly once whichever path sees it.
+pub(crate) struct Refresher {
+    last: Vec<Drive>,
+    tx: Sender<DriveEvent>,
+    wake: Wake,
+    lister: fn() -> Vec<Drive>,
+    timing: bool,
+}
+
+impl Refresher {
+    fn new(
+        last: Vec<Drive>,
+        tx: Sender<DriveEvent>,
+        wake: Wake,
+        lister: fn() -> Vec<Drive>,
+    ) -> Self {
+        Refresher {
+            last,
+            tx,
+            wake,
+            lister,
+            timing: std::env::var_os("DV_TIMING").is_some(),
+        }
+    }
+
+    /// Reads the volume list, sends what changed since the last read and wakes the app. `false`
+    /// once the receiver is gone.
+    pub(crate) fn refresh(&mut self, via: Via) -> bool {
+        let now = (self.lister)();
+        let events = diff(&self.last, &now);
+        let previous = std::mem::replace(&mut self.last, now);
+        for e in events {
+            if self.timing {
+                eprintln!("{}", timing_line(&e, &previous, via));
+            }
+            if self.tx.send(e).is_err() {
+                return false;
+            }
+            (*self.wake)();
+        }
+        true
+    }
+}
+
+/// `dv: drive event <Arrived|Removed> <letter>: via <device message|poll>`; a removal's letter
+/// comes from the list before the change.
+fn timing_line(e: &DriveEvent, previous: &[Drive], via: Via) -> String {
+    let (kind, letter) = match e {
+        DriveEvent::Arrived(d) => ("Arrived", d.letter),
+        DriveEvent::Removed(serial) => (
+            "Removed",
+            previous
+                .iter()
+                .find(|d| d.serial == *serial)
+                .map_or('?', |d| d.letter),
+        ),
+    };
+    format!("dv: drive event {kind} {letter}: via {}", via.label())
+}
+
+/// Keeps the watcher thread running; stop it with [`WatchHandle::stop`] or by dropping it. Both
+/// wait at most about 2 s for the thread, then leave it detached.
 pub struct WatchHandle {
     stop: Arc<AtomicBool>,
+    /// The event watcher's Win32 thread id once its message queue exists; 0 before then and for
+    /// the polling watcher.
+    thread_id: Arc<AtomicU32>,
     thread: Option<JoinHandle<()>>,
 }
 
 impl WatchHandle {
-    /// Asks the watcher to stop and waits for it. Returns within about 100 ms.
+    /// Asks the watcher to stop and waits for it (bounded, see the type docs).
     pub fn stop(mut self) {
+        self.shutdown();
+    }
+
+    fn shutdown(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
-        if let Some(t) = self.thread.take() {
-            let _ = t.join();
+        let Some(t) = self.thread.take() else {
+            return;
+        };
+        let deadline = Instant::now() + STOP_WAIT;
+        loop {
+            // Posted again each round: the first post can land before the queue exists.
+            #[cfg(windows)]
+            device_window::post_quit(self.thread_id.load(Ordering::SeqCst));
+            if t.is_finished() {
+                let _ = t.join();
+                return;
+            }
+            if Instant::now() >= deadline {
+                eprintln!("dv: drive watcher did not stop within 2 s; leaving it detached");
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(5));
         }
     }
 
@@ -116,7 +264,7 @@ impl WatchHandle {
 
 impl Drop for WatchHandle {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::SeqCst);
+        self.shutdown();
     }
 }
 
@@ -143,36 +291,71 @@ fn spawn_watch(
     let flag = stop.clone();
     let thread = std::thread::Builder::new()
         .name("dv-drives-watch".into())
-        .spawn(move || {
-            const SLICE: Duration = Duration::from_millis(100);
-            let mut last = initial;
-            loop {
-                let mut slept = Duration::ZERO;
-                while slept < interval {
-                    if flag.load(Ordering::SeqCst) {
-                        return;
-                    }
-                    let step = SLICE.min(interval - slept);
-                    std::thread::sleep(step);
-                    slept += step;
-                }
-                if flag.load(Ordering::SeqCst) {
-                    return;
-                }
-                let now = lister();
-                let events = diff(&last, &now);
-                last = now;
-                for e in events {
-                    if tx.send(e).is_err() {
-                        return;
-                    }
-                    (*wake)();
-                }
-            }
-        })
+        .spawn(move || poll_loop(interval, Refresher::new(initial, tx, wake, lister), &flag))
         .expect("spawn drive watcher");
     WatchHandle {
         stop,
+        thread_id: Arc::new(AtomicU32::new(0)),
+        thread: Some(thread),
+    }
+}
+
+fn poll_loop(interval: Duration, mut refresher: Refresher, flag: &AtomicBool) {
+    const SLICE: Duration = Duration::from_millis(100);
+    loop {
+        let mut slept = Duration::ZERO;
+        while slept < interval {
+            if flag.load(Ordering::SeqCst) {
+                return;
+            }
+            let step = SLICE.min(interval - slept);
+            std::thread::sleep(step);
+            slept += step;
+        }
+        if flag.load(Ordering::SeqCst) || !refresher.refresh(Via::Poll) {
+            return;
+        }
+    }
+}
+
+/// Reports volume changes against `initial` the moment Windows announces them. On Windows a
+/// thread `dv-drives-events` owns a hidden window that receives `WM_DEVICECHANGE`; each volume
+/// notice re-reads the list at once and again after 300 ms and 1 s, and a 5 s poll on the same
+/// thread catches changes that send no message. Without the window (or off Windows) it polls
+/// every 2 s. Stops like [`watch`].
+pub fn watch_events(initial: Vec<Drive>, tx: Sender<DriveEvent>, wake: Wake) -> WatchHandle {
+    spawn_events(initial, tx, wake, candidates)
+}
+
+fn spawn_events(
+    initial: Vec<Drive>,
+    tx: Sender<DriveEvent>,
+    wake: Wake,
+    lister: fn() -> Vec<Drive>,
+) -> WatchHandle {
+    let stop = Arc::new(AtomicBool::new(false));
+    let thread_id = Arc::new(AtomicU32::new(0));
+    let (flag, tid) = (stop.clone(), thread_id.clone());
+    let thread = std::thread::Builder::new()
+        .name("dv-drives-events".into())
+        .spawn(move || {
+            let refresher = Refresher::new(initial, tx, wake, lister);
+            #[cfg(windows)]
+            let refresher = match device_window::run(refresher, flag.clone(), &tid) {
+                Ok(()) => return,
+                Err((refresher, why)) => {
+                    eprintln!("dv: drive watcher has no device window ({why}); polling every 2 s");
+                    refresher
+                }
+            };
+            #[cfg(not(windows))]
+            let _ = &tid;
+            poll_loop(FALLBACK_POLL, refresher, &flag);
+        })
+        .expect("spawn drive event watcher");
+    WatchHandle {
+        stop,
+        thread_id,
         thread: Some(thread),
     }
 }
@@ -296,5 +479,114 @@ mod tests {
             );
             std::thread::sleep(Duration::from_millis(10));
         }
+    }
+
+    #[test]
+    fn device_notices_map_arrival_and_removal_of_volumes_only() {
+        assert_eq!(
+            parse_device_notice(0x8000, 2),
+            Some(DeviceNotice::VolumeArrived)
+        );
+        assert_eq!(
+            parse_device_notice(0x8004, 2),
+            Some(DeviceNotice::VolumeRemoved)
+        );
+        // Registered volume-interface notices count too.
+        assert_eq!(
+            parse_device_notice(0x8000, 5),
+            Some(DeviceNotice::VolumeArrived)
+        );
+        assert_eq!(
+            parse_device_notice(0x8004, 5),
+            Some(DeviceNotice::VolumeRemoved)
+        );
+        // Other device types (ports, handles, OEM) and other wParams do not.
+        assert_eq!(parse_device_notice(0x8000, 3), None);
+        assert_eq!(parse_device_notice(0x8004, 6), None);
+        // DBT_DEVICEQUERYREMOVE, DBT_DEVICEREMOVEPENDING, DBT_DEVNODES_CHANGED.
+        assert_eq!(parse_device_notice(0x8001, 2), None);
+        assert_eq!(parse_device_notice(0x8003, 2), None);
+        assert_eq!(parse_device_notice(0x0007, 2), None);
+        assert!(notice_has_header(0x8000) && notice_has_header(0x8004));
+        assert!(!notice_has_header(0x0007));
+    }
+
+    #[test]
+    fn settle_schedule_reads_at_once_then_twice_before_the_safety_poll() {
+        assert_eq!(SETTLE_SCHEDULE_MS, [0, 300, 1_000]);
+        assert!(SETTLE_SCHEDULE_MS.windows(2).all(|w| w[0] < w[1]));
+        assert!(u128::from(SETTLE_SCHEDULE_MS[2]) < SAFETY_POLL.as_millis());
+        assert_eq!(SAFETY_POLL, Duration::from_secs(5));
+    }
+
+    #[test]
+    fn refresh_reports_each_change_once_whichever_path_reads_first() {
+        use std::sync::atomic::AtomicUsize;
+        static STEP: AtomicUsize = AtomicUsize::new(0);
+        fn lister() -> Vec<Drive> {
+            if STEP.load(Ordering::SeqCst) == 0 {
+                vec![]
+            } else {
+                vec![drive('Q', 7)]
+            }
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let w = wakes.clone();
+        let wake: Wake = Arc::new(move || {
+            w.fetch_add(1, Ordering::SeqCst);
+        });
+        let mut r = Refresher::new(vec![], tx, wake, lister);
+        assert!(r.refresh(Via::Poll));
+        assert!(rx.try_recv().is_err());
+        STEP.store(1, Ordering::SeqCst);
+        // The device message, its delayed re-reads and the poll all see the same new drive.
+        assert!(r.refresh(Via::DeviceMessage));
+        assert!(r.refresh(Via::DeviceMessage));
+        assert!(r.refresh(Via::Poll));
+        let got: Vec<DriveEvent> = rx.try_iter().collect();
+        assert_eq!(got, vec![DriveEvent::Arrived(drive('Q', 7))]);
+        assert_eq!(wakes.load(Ordering::SeqCst), 1);
+        drop(rx);
+        STEP.store(0, Ordering::SeqCst);
+        assert!(!r.refresh(Via::Poll), "a gone receiver ends the watcher");
+    }
+
+    #[test]
+    fn timing_line_names_the_letter_and_the_path() {
+        let before = vec![drive('Q', 7)];
+        assert_eq!(
+            timing_line(
+                &DriveEvent::Arrived(drive('R', 8)),
+                &before,
+                Via::DeviceMessage
+            ),
+            "dv: drive event Arrived R: via device message"
+        );
+        assert_eq!(
+            timing_line(&DriveEvent::Removed(7), &before, Via::Poll),
+            "dv: drive event Removed Q: via poll"
+        );
+    }
+
+    #[test]
+    fn watch_events_starts_and_stops_within_two_seconds() {
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let wake: Wake = Arc::new(|| {});
+        let start = std::time::Instant::now();
+        let handle = watch_events(candidates(), tx, wake);
+        // Let the thread reach its message loop before stopping it.
+        std::thread::sleep(Duration::from_millis(100));
+        handle.stop();
+        assert!(start.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn watch_events_stops_even_when_dropped_at_once() {
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let wake: Wake = Arc::new(|| {});
+        let start = std::time::Instant::now();
+        drop(watch_events(Vec::new(), tx, wake));
+        assert!(start.elapsed() < Duration::from_secs(2));
     }
 }
