@@ -21,6 +21,8 @@ pub enum View {
         path: PathBuf,
     },
     Starred,
+    /// The Colors screen: search every drive's photos by color, and the collage tray.
+    Colors,
     /// The Storage screen for the drive with `serial`.
     Storage {
         serial: u32,

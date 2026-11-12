@@ -127,7 +127,10 @@ pub fn storage(s: &State) -> El {
     let p = palette();
     let serial = match s.view {
         crate::project::View::Storage { serial } => serial,
-        _ => 0,
+        crate::project::View::Library
+        | crate::project::View::Project { .. }
+        | crate::project::View::Starred
+        | crate::project::View::Colors => 0,
     };
     let drive = s.drives.iter().find(|d| d.drive.serial == serial);
     let online = s.is_connected(serial);

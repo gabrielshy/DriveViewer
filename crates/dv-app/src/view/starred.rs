@@ -7,7 +7,7 @@ use crate::format;
 use crate::state::State;
 use crate::theme::{self, palette};
 
-use super::project::{TileAt, columns, grid, tile};
+use super::project::{TileAt, TileSpec, columns, grid, tile};
 
 /// Lists stars in drive-tree order (bucket, project, file), not in the order they were
 /// starred: the state keeps no star timestamps. Star-time order is deferred. Reads the
@@ -31,7 +31,13 @@ pub fn starred(s: &State) -> El {
             project_rel: &e.project_rel,
         };
         let caption = format!("{} / {}", e.bucket, e.project_name);
-        tiles.push(tile(s, "", &at, &e.file, Some(caption), None));
+        tiles.push(tile(
+            s,
+            &TileSpec {
+                caption: Some(caption),
+                ..TileSpec::new(&at, &e.file)
+            },
+        ));
     }
 
     let n = tiles.len();

@@ -48,6 +48,30 @@ accept-storage:
 accept-storage-standin:
     powershell -ExecutionPolicy Bypass -File tests/acceptance/storage.ps1 -StandIn
 
+# Drag a file out of the dragout example into an Explorer window on a fresh temp folder, driving
+# the real mouse with SendInput for about 3 s (hands off the mouse). Passes when the file is
+# copied and the source is still there.
+accept-dragout:
+    powershell -ExecutionPolicy Bypass -File tests/acceptance/dragout.ps1
+
+# Colors on the real drive (F:): cold color index count, palette time, palette swatches (14), a
+# swatch search (query time, under 50 ms in a release build), collage add, Copy paths, Clear.
+# Pass -Release for the optimized build and -ColdAt 600 when the cold index needs longer.
+# Exits 2 when F: is not attached.
+accept-colors:
+    powershell -ExecutionPolicy Bypass -File tests/acceptance/colors.ps1 -Release -ColdAt 600
+
+# The same flow on a generated stand-in drive (15 JPEGs of distinct hues, subst to Q..Z).
+accept-colors-standin:
+    powershell -ExecutionPolicy Bypass -File tests/acceptance/colors.ps1 -StandIn
+
+# A drag from the real app: opens the first project on F:, drags its first tile into an Explorer
+# window on an empty temp folder with SendInput (hands off the mouse for about 5 s), checks the
+# copy matches and the source is intact. Pass -StandIn for the generated drive (its card must be
+# visible, so with F: attached use the default).
+accept-dragout-app:
+    powershell -ExecutionPolicy Bypass -File tests/acceptance/dragout-app.ps1
+
 # The same checks on a generated stand-in drive (12 JPEGs in a temp folder, subst to Q..Z).
 # About four minutes; removes the subst, the folder and the test stars when done.
 accept-project-standin:

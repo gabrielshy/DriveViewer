@@ -18,6 +18,7 @@ dv-drives = { path = "../dv-drives" }
 dv-preview = { path = "../dv-preview" }
 dv-cache = { path = "../dv-cache" }
 dv-dupes = { path = "../dv-dupes" }
+dv-dragout = { path = "../dv-dragout" }
 blake3 = { workspace = true }
 
 [dev-dependencies]

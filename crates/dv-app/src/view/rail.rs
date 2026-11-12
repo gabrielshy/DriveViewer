@@ -3,7 +3,8 @@ use rune::{El, col, el, row, text};
 use crate::format;
 use crate::project::View;
 use crate::state::{
-    DriveView, ScanStatus, State, go_library, open_starred, open_storage, storage_serial,
+    DriveView, ScanStatus, State, go_library, open_colors, open_starred, open_storage,
+    storage_serial,
 };
 use crate::theme::{self, RADIUS_CARD, RADIUS_CONTROL, palette};
 
@@ -28,11 +29,12 @@ pub fn rail(s: &State) -> El {
 
     // Starred files on connected drives: the same list the Starred screen shows.
     let stars: usize = s.visible_starred().count();
-    // (library, starred, storage) highlight.
-    let (on_library, on_starred, on_storage) = match s.view {
-        View::Library | View::Project { .. } => (true, false, false),
-        View::Starred => (false, true, false),
-        View::Storage { .. } => (false, false, true),
+    // (library, starred, colors, storage) highlight.
+    let (on_library, on_starred, on_colors, on_storage) = match s.view {
+        View::Library | View::Project { .. } => (true, false, false, false),
+        View::Starred => (false, true, false, false),
+        View::Colors => (false, false, true, false),
+        View::Storage { .. } => (false, false, false, true),
     };
     let nav = col()
         .gap(2.0)
@@ -48,6 +50,10 @@ pub fn rail(s: &State) -> El {
                 (stars > 0).then_some(stars),
             )
             .on_press(|s: &mut State| open_starred(s)),
+        )
+        .child(
+            nav_item("nav-colors", "Colors", on_colors, None)
+                .on_press(|s: &mut State| open_colors(s)),
         )
         .child(
             nav_item("nav-storage", "Storage", on_storage, None).on_press(|s: &mut State| {

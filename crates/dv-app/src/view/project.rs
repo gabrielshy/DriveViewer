@@ -3,13 +3,17 @@
 
 use std::path::{Path, PathBuf};
 
+use dv_preview::{ColorSlot, SLOTS};
 use dv_scan::{FileEntry, FileKind, Project};
-use rune::{El, ScrollSpec, SurfaceFit, col, el, row, text};
+use rune::{Drag, El, ScrollSpec, SurfaceFit, Tx, col, el, row, text};
 
 use crate::format;
 use crate::project::{ProjectModel, shot_label};
 use crate::shell;
-use crate::state::{State, ThumbState, go_library, show_more_in, toggle_star_in};
+use crate::state::{
+    State, ThumbState, drag_phase, file_drag_paths, go_library, show_more_in, toggle_collage,
+    toggle_star_in,
+};
 use crate::theme::{self, RADIUS_CONTROL, palette};
 
 use super::card::display_name;
@@ -74,49 +78,132 @@ pub struct TileAt<'a> {
     pub project_rel: &'a Path,
 }
 
-/// One photo: an image box with the star button over its top-right corner, the file name
-/// below and an optional caption. `width` fixes the tile's width; `None` lets it grow.
-/// `prefix` goes before the `ptile-`/`star-` keys, so the starred strip's copy of a tile
-/// (`strip-`) keeps keys apart from the same file's tile in its group.
-pub fn tile(
-    s: &State,
-    prefix: &str,
-    at: &TileAt,
-    f: &FileEntry,
-    caption: Option<String>,
-    width: Option<f32>,
+/// What one tile shows. `TileSpec::new` gives a plain Project-screen tile; callers change the
+/// fields they need with struct update syntax.
+pub struct TileSpec<'a> {
+    /// Goes before every key of the tile, so the starred strip's copy of a tile (`strip-`)
+    /// keeps keys apart from the same file's tile in its group.
+    pub prefix: &'a str,
+    pub at: &'a TileAt<'a>,
+    pub file: &'a FileEntry,
+    /// A second line under the file name.
+    pub caption: Option<String>,
+    /// Fixes the tile's width; `None` lets it grow.
+    pub width: Option<f32>,
+    /// The tile's own key stem after the prefix: `ptile-`, or `cres-` for a color result.
+    pub stem: &'static str,
+    /// Show the star button (a loose file has no project to star it in).
+    pub star: bool,
+    /// The file's colors, drawn as a thin bar under the image, widths by weight.
+    pub colors: Option<&'a [ColorSlot; SLOTS]>,
+}
+
+impl<'a> TileSpec<'a> {
+    pub fn new(at: &'a TileAt<'a>, file: &'a FileEntry) -> TileSpec<'a> {
+        TileSpec {
+            prefix: "",
+            at,
+            file,
+            caption: None,
+            width: None,
+            stem: "ptile-",
+            star: true,
+            colors: None,
+        }
+    }
+}
+
+/// A 26 pt control laid over a thumbnail's corner (`right` picks the corner), shown on hover
+/// unless `on`, when it stays and its glyph turns amber.
+fn overlay_button(
+    key: String,
+    label: &'static str,
+    glyph: &'static str,
+    on: bool,
+    right: bool,
 ) -> El {
     let p = palette();
-    let (serial, root) = (at.serial, at.root);
-    let id = path_id(&f.rel_path);
-    let starred = s.is_starred(serial, &f.rel_path);
-
-    let rel = f.rel_path.clone();
-    let owner = at.project_rel.to_path_buf();
-    let mut star = row()
-        .key(format!("{prefix}star-{serial:08X}-{id}"))
+    let b = row()
+        .key(key)
         .role("button")
-        .label(if starred { "Unstar" } else { "Star" })
+        .label(label)
         .w(26.0)
         .h(26.0)
         .radius(RADIUS_CONTROL)
         .fill(p.overlay)
         .center()
-        // Pinned to the box's top-right corner, so it follows the tile's grown width.
-        .pin(None, Some(6.0), Some(6.0), None)
-        .on_press(move |s: &mut State| {
-            toggle_star_in(s, serial, &owner, &rel);
-        })
+        // Pinned to a corner of the box, so it follows the tile's grown width.
+        .pin(
+            (!right).then_some(6.0),
+            Some(6.0),
+            right.then_some(6.0),
+            None,
+        )
         .child(
-            text("★")
+            text(glyph)
                 .font(theme::UI_MED)
-                .color(if starred { p.accent } else { p.text2 }),
+                .color(if on { p.accent } else { p.text2 }),
         );
-    star = if starred {
-        star.opacity(1.0)
+    if on {
+        b.opacity(1.0)
     } else {
-        star.group_opacity(0.0, 1.0)
-    };
+        b.group_opacity(0.0, 1.0)
+    }
+}
+
+/// The add-to-collage button over a thumbnail's top-left corner: a plus, amber while the file
+/// is in the collage. Pressing it adds or removes the file.
+pub fn collage_button(s: &State, prefix: &str, serial: u32, f: &FileEntry) -> El {
+    let id = path_id(&f.rel_path);
+    let on = s.collage.contains(serial, &f.rel_path);
+    let (rel, size) = (f.rel_path.clone(), f.size);
+    overlay_button(
+        format!("{prefix}cadd-{serial:08X}-{id}"),
+        if on {
+            "Remove from the collage"
+        } else {
+            "Add to the collage"
+        },
+        "+",
+        on,
+        false,
+    )
+    .on_press(move |s: &mut State| {
+        toggle_collage(s, serial, &rel, size);
+    })
+}
+
+/// A thin bar of a file's colors, each as wide as its weight.
+pub fn color_bar(slots: &[ColorSlot; SLOTS]) -> El {
+    let mut bar = row().w_full().h(4.0).radius(2.0).clip_rounded(2.0);
+    for c in slots.iter().filter(|c| c.weight > 0.0) {
+        bar = bar.child(el().grow(c.weight).h(4.0).fill(theme::lab([c.l, c.a, c.b])));
+    }
+    bar
+}
+
+/// One photo: an image box with the collage button over its top-left corner and the star
+/// button over its top-right, the file name below and an optional caption. Double-clicking
+/// the image opens the file; dragging it hands the file to another app as a copy.
+pub fn tile(s: &State, spec: &TileSpec) -> El {
+    let p = palette();
+    let (prefix, f) = (spec.prefix, spec.file);
+    let (serial, root) = (spec.at.serial, spec.at.root);
+    let id = path_id(&f.rel_path);
+    let starred = s.is_starred(serial, &f.rel_path);
+
+    let rel = f.rel_path.clone();
+    let owner = spec.at.project_rel.to_path_buf();
+    let star = overlay_button(
+        format!("{prefix}star-{serial:08X}-{id}"),
+        if starred { "Unstar" } else { "Star" },
+        "★",
+        starred,
+        true,
+    )
+    .on_press(move |s: &mut State| {
+        toggle_star_in(s, serial, &owner, &rel);
+    });
 
     let full: PathBuf = root.join(&f.rel_path);
     let online = s.is_connected(serial);
@@ -138,8 +225,18 @@ pub fn tile(
         image.on_double_press(move |_s: &mut State| shell::open_folder(full.clone()))
     } else {
         image
+    };
+    let drag_rel = f.rel_path.clone();
+    let mut image = image
+        .on_drag(move |s: &mut State, d: &mut Drag, _tx: &mut Tx| {
+            drag_phase(s, d.phase, d.dx, d.dy, |s| {
+                file_drag_paths(s, serial, &drag_rel)
+            });
+        })
+        .child(collage_button(s, prefix, serial, f));
+    if spec.star {
+        image = image.child(star);
     }
-    .child(star);
 
     let name = f
         .rel_path
@@ -147,22 +244,25 @@ pub fn tile(
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
     let mut t = col()
-        .key(format!("{prefix}ptile-{serial:08X}-{id}"))
+        .key(format!("{prefix}{}{serial:08X}-{id}", spec.stem))
         .min_w(0.0)
         .gap(6.0)
         .hover_group()
-        .child(image)
-        .child(
-            text(name)
-                .font(theme::MONO_SMALL)
-                .color(p.muted)
-                .truncate()
-                .w_full()
-                .min_w(0.0),
-        );
-    if let Some(c) = caption {
+        .child(image);
+    if let Some(slots) = spec.colors {
+        t = t.child(color_bar(slots));
+    }
+    t = t.child(
+        text(name)
+            .font(theme::MONO_SMALL)
+            .color(p.muted)
+            .truncate()
+            .w_full()
+            .min_w(0.0),
+    );
+    if let Some(c) = &spec.caption {
         t = t.child(
-            text(c)
+            text(c.clone())
                 .font(theme::MONO_SMALL)
                 .color(p.text2)
                 .truncate()
@@ -170,7 +270,7 @@ pub fn tile(
                 .min_w(0.0),
         );
     }
-    match width {
+    match spec.width {
         Some(w) => t.w(w),
         None => t.grow(1.0),
     }
@@ -195,7 +295,8 @@ pub fn grid(tiles: Vec<El>, cols: usize) -> El {
     g
 }
 
-fn button(key: &'static str, label: &'static str, enabled: bool) -> El {
+/// A secondary button: raised fill, hairline border; dimmed and inert when not `enabled`.
+pub fn button(key: &'static str, label: &'static str, enabled: bool) -> El {
     let p = palette();
     let b = row()
         .key(key)
@@ -311,7 +412,14 @@ pub fn project(s: &State) -> El {
         for chunk in starred.chunks(cols) {
             let mut r = row().gap(GAP);
             for f in chunk {
-                r = r.child(tile(s, "strip-", &at, f, None, Some(STRIP_TILE)));
+                r = r.child(tile(
+                    s,
+                    &TileSpec {
+                        prefix: "strip-",
+                        width: Some(STRIP_TILE),
+                        ..TileSpec::new(&at, f)
+                    },
+                ));
             }
             strip_rows = strip_rows.child(r);
         }
@@ -341,7 +449,7 @@ pub fn project(s: &State) -> El {
         }
         let tiles = g.files[..g.shown]
             .iter()
-            .map(|f| tile(s, "", &at, f, None, None))
+            .map(|f| tile(s, &TileSpec::new(&at, f)))
             .collect();
         let mut counts = format!(
             "{} · {}",

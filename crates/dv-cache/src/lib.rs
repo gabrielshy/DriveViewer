@@ -7,7 +7,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use dv_preview::Thumb;
+use dv_preview::{ColorSlot, SLOTS, Thumb};
 use rusqlite::{Connection, OptionalExtension, params};
 
 #[derive(Debug)]
@@ -83,6 +83,18 @@ CREATE TABLE IF NOT EXISTS hashes (
     hash           BLOB    NOT NULL,
     PRIMARY KEY (drive_serial, rel_key)
 );
+CREATE TABLE IF NOT EXISTS colors (
+    drive_serial   INTEGER NOT NULL,
+    rel_key        TEXT    NOT NULL,
+    size           INTEGER NOT NULL,
+    modified_ns    INTEGER NOT NULL,
+    slot           INTEGER NOT NULL,
+    l              REAL    NOT NULL,
+    a              REAL    NOT NULL,
+    b              REAL    NOT NULL,
+    weight         REAL    NOT NULL,
+    PRIMARY KEY (drive_serial, rel_key, slot)
+);
 ";
 
 /// Bumped whenever cached thumbnails made by older code are wrong in a way size and mtime
@@ -111,6 +123,9 @@ fn migrate(dir: &Path, db: &Connection) -> Result<(), CacheError> {
         )?;
         if has_files {
             db.execute("DELETE FROM files", [])?;
+            // Colors are made from the thumbnails, so they go with them (an older database may
+            // not have the table yet; the schema below makes it again).
+            db.execute("DROP TABLE IF EXISTS colors", [])?;
             let thumbs = dir.join("thumbs");
             match fs::remove_dir_all(&thumbs) {
                 Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
@@ -347,6 +362,170 @@ impl Cache {
         )?;
         Ok(())
     }
+
+    /// Stores a file's five dominant colors, replacing any earlier ones.
+    pub fn colors_store(
+        &mut self,
+        serial: u32,
+        rel_path: &Path,
+        size: u64,
+        modified: SystemTime,
+        slots: &[ColorSlot; SLOTS],
+    ) -> Result<(), CacheError> {
+        let key = path_key(rel_path);
+        let tx = self.db.transaction()?;
+        tx.execute(
+            "DELETE FROM colors WHERE drive_serial = ?1 AND rel_key = ?2",
+            params![serial as i64, key],
+        )?;
+        {
+            let mut stmt = tx.prepare(
+                "INSERT INTO colors (drive_serial, rel_key, size, modified_ns, slot, l, a, b, weight)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            )?;
+            for (i, s) in slots.iter().enumerate() {
+                stmt.execute(params![
+                    serial as i64,
+                    key,
+                    size as i64,
+                    ns(modified),
+                    i as i64,
+                    s.l as f64,
+                    s.a as f64,
+                    s.b as f64,
+                    s.weight as f64
+                ])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// A file's cached colors, only when all five slots are there with the same size and
+    /// modified time.
+    pub fn colors_lookup(
+        &self,
+        serial: u32,
+        rel_path: &Path,
+        size: u64,
+        modified: SystemTime,
+    ) -> Result<Option<[ColorSlot; SLOTS]>, CacheError> {
+        let mut stmt = self.db.prepare_cached(
+            "SELECT slot, l, a, b, weight FROM colors
+             WHERE drive_serial = ?1 AND rel_key = ?2 AND size = ?3 AND modified_ns = ?4",
+        )?;
+        let rows = stmt.query_map(
+            params![serial as i64, path_key(rel_path), size as i64, ns(modified)],
+            slot_row,
+        )?;
+        let mut out = [EMPTY_SLOT; SLOTS];
+        let mut seen = 0usize;
+        for row in rows {
+            let (i, slot) = row?;
+            if i < SLOTS {
+                out[i] = slot;
+                seen |= 1 << i;
+            }
+        }
+        Ok((seen == (1 << SLOTS) - 1).then_some(out))
+    }
+
+    /// Every file's colors on one drive, keyed by `path_key` (lowercase, backslashes), with the
+    /// size and modified time they were made for. Whether those still match is not checked
+    /// here: the caller compares them with its current tree (`ColorRow::matches`).
+    pub fn colors_for_drive(&self, serial: u32) -> Result<Vec<ColorRow>, CacheError> {
+        let mut stmt = self.db.prepare(
+            "SELECT rel_key, size, modified_ns, slot, l, a, b, weight FROM colors
+             WHERE drive_serial = ?1 ORDER BY rel_key, slot",
+        )?;
+        let rows = stmt.query_map(params![serial as i64], |r| {
+            let key: String = r.get(0)?;
+            let size: i64 = r.get(1)?;
+            let modified_ns: i64 = r.get(2)?;
+            let (i, slot) = slot_row_at(r, 3)?;
+            Ok((key, size as u64, modified_ns, i, slot))
+        })?;
+        let mut out: Vec<ColorRow> = Vec::new();
+        let mut current: Option<(ColorRow, usize)> = None;
+        let full = (1usize << SLOTS) - 1;
+        for row in rows {
+            let (key, size, modified_ns, i, slot) = row?;
+            if i >= SLOTS {
+                continue;
+            }
+            if current
+                .as_ref()
+                .is_some_and(|(c, _)| c.key.as_os_str() != key.as_str())
+                && let Some((done, seen)) = current.take()
+                && seen == full
+            {
+                out.push(done);
+            }
+            let entry = current.get_or_insert_with(|| {
+                (
+                    ColorRow {
+                        key: PathBuf::from(&key),
+                        size,
+                        modified_ns,
+                        slots: [EMPTY_SLOT; SLOTS],
+                    },
+                    0,
+                )
+            });
+            entry.0.slots[i] = slot;
+            entry.1 |= 1 << i;
+        }
+        if let Some((done, seen)) = current
+            && seen == full
+        {
+            out.push(done);
+        }
+        Ok(out)
+    }
+}
+
+/// One file's cached colors from `colors_for_drive`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ColorRow {
+    /// `path_key` of the file's drive-relative path.
+    pub key: PathBuf,
+    /// The size and modified time (Unix ns) of the file the colors were made from.
+    pub size: u64,
+    pub modified_ns: i64,
+    pub slots: [ColorSlot; SLOTS],
+}
+
+impl ColorRow {
+    /// True when the row was made from a file of this size and modified time.
+    pub fn matches(&self, size: u64, modified: SystemTime) -> bool {
+        self.size == size && self.modified_ns == ns(modified)
+    }
+}
+
+const EMPTY_SLOT: ColorSlot = ColorSlot {
+    l: 0.0,
+    a: 0.0,
+    b: 0.0,
+    weight: 0.0,
+};
+
+fn slot_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<(usize, ColorSlot)> {
+    slot_row_at(r, 0)
+}
+
+/// `(slot, l, a, b, weight)` starting at column `at`.
+fn slot_row_at(r: &rusqlite::Row<'_>, at: usize) -> rusqlite::Result<(usize, ColorSlot)> {
+    let i: i64 = r.get(at)?;
+    let f = |c: usize| -> rusqlite::Result<f32> { Ok(r.get::<_, f64>(at + c)? as f32) };
+    Ok((
+        usize::try_from(i).unwrap_or(usize::MAX),
+        ColorSlot {
+            l: f(1)?,
+            a: f(2)?,
+            b: f(3)?,
+            weight: f(4)?,
+        },
+    ))
 }
 
 #[cfg(test)]
@@ -586,6 +765,69 @@ mod tests {
         assert_eq!(cache.hash_lookup(8, p, 10, t).unwrap(), None, "other drive");
         cache.hash_store(7, p, 11, t, [3u8; 32]).unwrap();
         assert_eq!(cache.hash_lookup(7, p, 11, t).unwrap(), Some([3u8; 32]));
+    }
+
+    fn slots(seed: f32) -> [ColorSlot; SLOTS] {
+        std::array::from_fn(|i| ColorSlot {
+            l: seed + i as f32 * 0.1,
+            a: -0.05 * i as f32,
+            b: 0.02,
+            weight: 0.2,
+        })
+    }
+
+    #[test]
+    fn colors_round_trip_replace_and_invalidate() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cache = Cache::open(dir.path()).unwrap();
+        let t = UNIX_EPOCH + Duration::from_secs(1000);
+        let p = Path::new("Trip\\A.ARW");
+        assert_eq!(cache.colors_lookup(7, p, 10, t).unwrap(), None);
+        cache.colors_store(7, p, 10, t, &slots(0.1)).unwrap();
+        assert_eq!(cache.colors_lookup(7, p, 10, t).unwrap(), Some(slots(0.1)));
+        assert_eq!(
+            cache
+                .colors_lookup(7, Path::new("trip/a.arw"), 10, t)
+                .unwrap(),
+            Some(slots(0.1)),
+            "case-insensitive key"
+        );
+        assert_eq!(cache.colors_lookup(7, p, 11, t).unwrap(), None, "size");
+        assert_eq!(
+            cache
+                .colors_lookup(7, p, 10, t + Duration::from_secs(1))
+                .unwrap(),
+            None,
+            "mtime"
+        );
+        assert_eq!(cache.colors_lookup(8, p, 10, t).unwrap(), None, "drive");
+        cache.colors_store(7, p, 11, t, &slots(0.3)).unwrap();
+        assert_eq!(cache.colors_lookup(7, p, 11, t).unwrap(), Some(slots(0.3)));
+        assert_eq!(cache.colors_lookup(7, p, 10, t).unwrap(), None);
+        cache
+            .colors_store(7, Path::new("Trip\\B.JPG"), 5, t, &slots(0.5))
+            .unwrap();
+        cache
+            .colors_store(8, Path::new("x.jpg"), 5, t, &slots(0.6))
+            .unwrap();
+        let all = cache.colors_for_drive(7).unwrap();
+        let rows: Vec<(PathBuf, [ColorSlot; SLOTS])> =
+            all.iter().map(|r| (r.key.clone(), r.slots)).collect();
+        assert_eq!(
+            rows,
+            vec![
+                (PathBuf::from("trip\\a.arw"), slots(0.3)),
+                (PathBuf::from("trip\\b.jpg"), slots(0.5)),
+            ]
+        );
+        // Each row carries what it was made for, so a caller can drop stale ones.
+        assert!(all[0].matches(11, t));
+        assert!(!all[0].matches(10, t), "size");
+        assert!(!all[0].matches(11, t + Duration::from_secs(1)), "mtime");
+        assert!(all[1].matches(5, t));
+        drop(cache);
+        let cache = Cache::open(dir.path()).unwrap();
+        assert_eq!(cache.colors_lookup(7, p, 11, t).unwrap(), Some(slots(0.3)));
     }
 
     #[test]

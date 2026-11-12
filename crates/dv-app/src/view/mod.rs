@@ -1,7 +1,8 @@
 //! The window: a 40 pt title band, the rail, and the content area with the Library, a
-//! project, the Starred screen or the Storage screen.
+//! project, the Starred, Colors or Storage screen, and the collage tray under some of them.
 
 pub mod card;
+pub mod colors;
 pub mod library;
 pub mod project;
 pub mod rail;
@@ -68,13 +69,25 @@ fn screen(s: &State) -> El {
         .grow(1.0)
         .min_h(0.0)
     };
-    match &s.view {
+    let body = match &s.view {
         View::Project { .. } => match s.project {
             Some(_) => project::project(s),
             None => scrolled(library::library(s)),
         },
         View::Starred => scrolled(starred::starred(s)),
+        View::Colors => scrolled(colors::colors(s)),
         View::Storage { .. } => scrolled(storage::storage(s)),
         View::Library => scrolled(library::library(s)),
+    };
+    // The collage tray stays under the screen, outside its scroll.
+    if colors::tray_shows(s) {
+        col()
+            .grow(1.0)
+            .min_h(0.0)
+            .w_full()
+            .child(body)
+            .child(colors::tray(s))
+    } else {
+        body
     }
 }

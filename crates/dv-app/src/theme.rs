@@ -10,9 +10,14 @@ use rune::{Color, TextStyle};
 pub fn c(s: &str) -> Color {
     let h = s.strip_prefix('#').expect("palette hex starts with #");
     assert_eq!(h.len(), 6, "palette hex is #rrggbb: {s}");
-    let ch =
-        |i: usize| u8::from_str_radix(&h[i..i + 2], 16).expect("palette hex digits") as f32 / 255.0;
-    let lin = |v: f32| {
+    let ch = |i: usize| u8::from_str_radix(&h[i..i + 2], 16).expect("palette hex digits");
+    rgb([ch(0), ch(2), ch(4)])
+}
+
+/// sRGB bytes to Rune's linear-light `Color`.
+pub fn rgb([r, g, b]: [u8; 3]) -> Color {
+    let lin = |v: u8| {
+        let v = v as f32 / 255.0;
         if v <= 0.04045 {
             v / 12.92
         } else {
@@ -20,11 +25,17 @@ pub fn c(s: &str) -> Color {
         }
     };
     Color {
-        r: lin(ch(0)),
-        g: lin(ch(2)),
-        b: lin(ch(4)),
+        r: lin(r),
+        g: lin(g),
+        b: lin(b),
         a: 1.0,
     }
+}
+
+/// A photo-derived OKLab color for display. Only the Colors screen's swatches and color bars
+/// use it: every other color comes from `palette()`.
+pub fn lab(lab: [f32; 3]) -> Color {
+    rgb(dv_preview::color::oklab_to_srgb(lab))
 }
 
 pub struct Palette {
