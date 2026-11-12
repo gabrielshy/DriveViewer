@@ -144,6 +144,10 @@ function Run-Acceptance {
         Write-Host "Hashing run (--at $HashAt):"
         $rh = Run-Headless 'hash' $HashAt $null
         $log = $rh.Log
+        # Checked hashes are cached now and can change which overlap rows the Storage screen lists,
+        # so read the Compare button from a fresh view run rather than the pre-hashing one.
+        $r2 = Run-Headless 'view2' 120 $nav
+        $els = $r2.Elements
         $hl = $log | Where-Object { $_ -match $pat } | Select-Object -Last 1
     }
     $started = $log | Where-Object { $_ -match "^dv: hashing (\d+) candidates for ${letter}:" } | Select-Object -Last 1
