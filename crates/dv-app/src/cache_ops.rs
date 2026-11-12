@@ -6,8 +6,7 @@ use std::sync::Once;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread::JoinHandle;
 
-use dv_cache::Cache;
-use dv_preview::{ColorSlot, SLOTS};
+use dv_cache::{Cache, ColorRow};
 use dv_scan::Wake;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -35,12 +34,10 @@ pub enum StarsMsg {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum ColorsMsg {
-    /// Every cached color row of one drive, keyed by `dv_cache::path_key` (lowercase); the
-    /// state keeps the rows whose key matches a file in its current tree.
-    Loaded {
-        serial: u32,
-        rows: Vec<(PathBuf, [ColorSlot; SLOTS])>,
-    },
+    /// Every cached color row of one drive, keyed by `dv_cache::path_key` (lowercase), with
+    /// the size and modified time each was made for; the state keeps the rows whose key, size
+    /// and modified time match a file in its current tree.
+    Loaded { serial: u32, rows: Vec<ColorRow> },
 }
 
 /// Where the cache thread sends its replies.
@@ -160,6 +157,7 @@ fn run(cache_dir: PathBuf, rx: Receiver<CacheCmd>, tx: Replies, wake: Wake) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use dv_preview::{ColorSlot, SLOTS};
     use std::sync::Arc;
     use std::time::{Duration, Instant};
 
@@ -254,13 +252,12 @@ mod tests {
         ops.send(CacheCmd::LoadColors { serial: 7 });
         ops.send(CacheCmd::LoadColors { serial: 8 });
         let got = crx.recv_timeout(Duration::from_secs(10)).unwrap();
-        assert_eq!(
-            got,
-            ColorsMsg::Loaded {
-                serial: 7,
-                rows: vec![(PathBuf::from(r"trip\a.jpg"), slots)]
-            }
-        );
+        let ColorsMsg::Loaded { serial, rows } = got;
+        assert_eq!(serial, 7);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].key, PathBuf::from(r"trip\a.jpg"));
+        assert_eq!(rows[0].slots, slots);
+        assert!(rows[0].matches(3, t));
         let got = crx.recv_timeout(Duration::from_secs(10)).unwrap();
         assert_eq!(
             got,

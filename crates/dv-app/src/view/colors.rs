@@ -9,8 +9,8 @@ use crate::colors::{name_for, parse_hex};
 use crate::format;
 use crate::project::View;
 use crate::state::{
-    State, ThumbState, apply_hex, collage_paths_text, drag_phase, set_main_only, set_query_color,
-    set_tolerance, show_all_colors, tolerance_level,
+    COLOR_THUMBS, State, ThumbState, apply_hex, collage_paths_text, drag_phase, set_main_only,
+    set_query_color, set_tolerance, show_more_colors, tolerance_level,
 };
 use crate::theme::{self, RADIUS_CARD, RADIUS_CONTROL, palette};
 
@@ -76,7 +76,7 @@ fn picker(s: &State) -> El {
         .py(8.0)
         .radius(RADIUS_CONTROL)
         .fill(p.bg)
-        .border(1.0, if valid { p.border } else { p.accent_border })
+        .border(1.0, if valid { p.border } else { p.text2 })
         .color(p.text)
         .caret(p.accent, p.accent_border)
         .placeholder("#rrggbb", p.muted)
@@ -133,7 +133,10 @@ fn picker(s: &State) -> El {
         .fill(p.card)
         .border(1.0, p.border)
         .child(swatch)
-        .child(control("Hex", row().child(hex)))
+        .child(control(
+            if valid { "Hex" } else { "Hex, as #rrggbb" },
+            row().child(hex),
+        ))
         .child(control(
             "Tolerance",
             row()
@@ -232,7 +235,8 @@ fn results(s: &State) -> El {
             .color(p.muted),
         );
 
-    let shown = s.color_shown.min(n);
+    // Bounded: the grid builds at most `COLOR_THUMBS` tiles per frame however many hits.
+    let shown = s.color_shown.min(COLOR_THUMBS).min(n);
     let mut tiles = Vec::with_capacity(shown);
     for r in &s.color_hits[..shown] {
         let Some(root) = s
@@ -265,14 +269,25 @@ fn results(s: &State) -> El {
         .gap(16.0)
         .child(head)
         .child(grid(tiles, columns(0.0)));
-    if shown < n {
+    if shown < n.min(COLOR_THUMBS) {
         out = out.child(
-            text(format!("Show all {}", format::count(n as u64)))
-                .key("colors-show-all")
+            text("Show more")
+                .key("colors-show-more")
                 .role("button")
                 .font(theme::UI_MED)
                 .color(p.text2)
-                .on_press(|s: &mut State| show_all_colors(s)),
+                .on_press(|s: &mut State| show_more_colors(s)),
+        );
+    } else if shown < n {
+        out = out.child(
+            text(format!(
+                "The closest {} are shown. Narrow the tolerance to see a tighter set.",
+                format::count(shown as u64)
+            ))
+            .key("colors-capped")
+            .font(theme::UI)
+            .color(p.muted)
+            .wrap(),
         );
     }
     out
@@ -320,18 +335,26 @@ pub fn tray(s: &State) -> El {
     let n = s.collage.len();
     let has = n > 0;
     let noun = if n == 1 { "photo" } else { "photos" };
+    let offline = n - s.collage.online_count(s);
+    // The bytes count only connected drives' files, so the offline ones are named apart.
+    let offline_part = if offline > 0 {
+        format!(" ({} offline)", format::count(offline as u64))
+    } else {
+        String::new()
+    };
     let totals = format!(
-        "{} {noun} · {}",
+        "{} {noun}{offline_part} · {}",
         format::count(n as u64),
         format::bytes(s.collage.bytes(s))
     );
 
-    let ink = if has { p.accent } else { p.muted };
-    let handle_text = if s.show_copied() {
-        "Copied"
-    } else {
-        "Drag into Canva, Photoshop or Resolve"
-    };
+    // Neutral styling: the accent is reserved for selection, stars, scan progress and nav.
+    let ink = if has { p.text } else { p.muted };
+    let note = s.drag_note();
+    let handle_text = note
+        .as_deref()
+        .unwrap_or("Drag into Canva, Photoshop or Resolve")
+        .to_string();
     let mut handle = row()
         .key("tray-drag")
         .role("button")
@@ -341,10 +364,15 @@ pub fn tray(s: &State) -> El {
         .gap(10.0)
         .center_y()
         .radius(RADIUS_CONTROL)
-        .fill(if has { p.accent_bg } else { p.raised })
-        .border(1.0, if has { p.accent_border } else { p.border })
+        .fill(p.raised)
+        .border(1.0, p.border)
         .child(grip(ink))
-        .child(text(handle_text).font(theme::UI_MED).color(ink));
+        .child(
+            text(handle_text)
+                .key("tray-note")
+                .font(theme::UI_MED)
+                .color(ink),
+        );
     handle = if has {
         handle.on_drag(|s: &mut State, d: &mut Drag, _tx: &mut Tx| {
             drag_phase(s, d.phase, d.dx, d.dy, |s| s.collage.absolute_paths(s));

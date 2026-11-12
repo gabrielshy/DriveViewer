@@ -45,9 +45,14 @@ pub struct PreviewMsg {
     /// `Ok(Some(tile))` for demand and picks; `Ok(None)` for a Rest-tier file that is now cached (the UI
     /// does not show those yet, so no tile is decoded); `Err` when no preview could be made.
     pub result: Result<Option<Tile>, String>,
-    /// The file's dominant colors, for every tier, when a thumb exists (made now or cached):
-    /// from the cache's colors table when it has them, else from a 64 px decode of the thumb.
+    /// The file's dominant colors, when a thumb exists (made now or cached): from the cache's
+    /// colors table when it has them, else from a 64 px decode of the thumb. A Rest message
+    /// carries them itself. A Demand or Picks tile message carries none: its colors follow in
+    /// a second, `colors_only` message, so the tile never waits on color work.
     pub colors: Option<[ColorSlot; SLOTS]>,
+    /// True for the colors message that follows a Demand or Picks job's tile message: only
+    /// `colors` counts (`result` is `Ok(None)` and means nothing).
+    pub colors_only: bool,
 }
 
 /// What `make_tile` produced for one job.
@@ -57,6 +62,9 @@ struct Made {
     /// True when the colors came from decoding the thumb (not from the cache). Read by tests.
     #[cfg_attr(not(test), allow(dead_code))]
     colors_decoded: bool,
+    /// Demand and Picks: the thumb JPEG whose colors the worker works out after it has sent
+    /// the tile.
+    colors_later: Option<Vec<u8>>,
 }
 
 impl Made {
@@ -65,6 +73,17 @@ impl Made {
             result: Err(e.into()),
             colors: None,
             colors_decoded: false,
+            colors_later: None,
+        }
+    }
+
+    /// A Demand or Picks result: the tile now, colors from `jpeg` after it is sent.
+    fn tile(result: Result<Option<Tile>, String>, jpeg: Vec<u8>) -> Made {
+        Made {
+            result,
+            colors: None,
+            colors_decoded: false,
+            colors_later: Some(jpeg),
         }
     }
 }
@@ -438,22 +457,91 @@ fn worker(
                 tier,
                 result: made.result,
                 colors: made.colors,
+                colors_only: false,
             })
             .is_err()
         {
             return;
         }
         (*wake)();
+        // Demand and Picks: the tile is out; now the colors, sent before they are stored.
+        let Some(jpeg) = made.colors_later else {
+            continue;
+        };
+        let key = file_key(&job);
+        let found = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            colors_for_tile(cache.as_ref(), &key, &jpeg)
+        }))
+        .unwrap_or((None, false));
+        let (Some(colors), decoded) = found else {
+            continue;
+        };
+        #[cfg(test)]
+        if decoded {
+            shared.color_decodes.fetch_add(1, Ordering::SeqCst);
+        }
+        if tx
+            .send(PreviewMsg {
+                serial: job.serial,
+                rel_path: job.entry.rel_path.clone(),
+                tier,
+                result: Ok(None),
+                colors: Some(colors),
+                colors_only: true,
+            })
+            .is_err()
+        {
+            return;
+        }
+        (*wake)();
+        if decoded {
+            store_colors(cache.as_mut(), &key, &colors);
+        }
     }
+}
+
+fn file_key(job: &PreviewJob) -> FileKey<'_> {
+    FileKey {
+        serial: job.serial,
+        rel_path: &job.entry.rel_path,
+        size: job.entry.size,
+        modified: job.entry.modified,
+    }
+}
+
+/// The colors of a file whose tile was just sent: the cached ones, else decoded from `jpeg`
+/// (then `.1` is true and the caller stores them once they are sent).
+fn colors_for_tile(
+    cache: Option<&Cache>,
+    key: &FileKey,
+    jpeg: &[u8],
+) -> (Option<[ColorSlot; SLOTS]>, bool) {
+    if let Some(c) = cache.and_then(|c| lookup_colors(c, key)) {
+        return (Some(c), false);
+    }
+    (decode_colors(jpeg), true)
+}
+
+/// The cache's colors for `key`, `None` on a miss or an error (logged).
+fn lookup_colors(c: &Cache, key: &FileKey) -> Option<[ColorSlot; SLOTS]> {
+    c.colors_lookup(key.serial, key.rel_path, key.size, key.modified)
+        .unwrap_or_else(|e| {
+            eprintln!(
+                "dv: color lookup failed for {}: {e}",
+                key.rel_path.display()
+            );
+            None
+        })
 }
 
 /// Demand and picks get a tile; Rest-tier files are only cached (`Ok(None)`). Only errors that say
 /// something about the file itself are remembered as failed: an IO error (a yanked drive, a
 /// file that vanished) is reported but not recorded, so the next run tries again.
 ///
-/// Every tier also carries the file's colors once a thumb exists: `colors_lookup` first, and
-/// only when the cache has none, a 64 px decode of the thumb JPEG in hand (stored afterwards).
-/// A Rest-tier cache hit with cached colors never reads the thumb file.
+/// Rest carries the file's colors once a thumb exists: `colors_lookup` first, and only when the
+/// cache has none, a 64 px decode of the thumb JPEG in hand (stored afterwards). A Rest-tier
+/// cache hit with cached colors never reads the thumb file. Demand and Picks hand the thumb
+/// JPEG back in `colors_later` instead: the worker sends the tile first, then the colors.
 fn make_tile(mut cache: Option<&mut Cache>, job: &PreviewJob, tier: Tier) -> Made {
     let kind = match job.entry.kind {
         FileKind::Raw => Kind::Raw,
@@ -461,23 +549,8 @@ fn make_tile(mut cache: Option<&mut Cache>, job: &PreviewJob, tier: Tier) -> Mad
         FileKind::Video => Kind::Video,
         FileKind::Other => return Made::err("unsupported: not an image"),
     };
-    let key = FileKey {
-        serial: job.serial,
-        rel_path: &job.entry.rel_path,
-        size: job.entry.size,
-        modified: job.entry.modified,
-    };
+    let key = file_key(job);
     let want_tile = matches!(tier, Tier::Demand | Tier::Picks);
-    let cached_colors = |c: &Cache| {
-        c.colors_lookup(key.serial, key.rel_path, key.size, key.modified)
-            .unwrap_or_else(|e| {
-                eprintln!(
-                    "dv: color lookup failed for {}: {e}",
-                    job.entry.rel_path.display()
-                );
-                None
-            })
-    };
 
     if let Some(c) = cache.as_deref() {
         let found = c.lookup(&key).unwrap_or_else(|e| {
@@ -488,40 +561,32 @@ fn make_tile(mut cache: Option<&mut Cache>, job: &PreviewJob, tier: Tier) -> Mad
             Lookup::Miss
         });
         match found {
+            Lookup::Hit(path) if want_tile => {
+                let jpeg = match std::fs::read(&path) {
+                    Ok(j) => j,
+                    Err(e) => return Made::err(e.to_string()),
+                };
+                return Made::tile(tile_from_jpeg(&jpeg).map(Some), jpeg);
+            }
             Lookup::Hit(path) => {
-                let colors = cached_colors(c);
-                if !want_tile && colors.is_some() {
+                let colors = lookup_colors(c, &key);
+                if colors.is_some() {
                     return Made {
                         result: Ok(None),
                         colors,
                         colors_decoded: false,
+                        colors_later: None,
                     };
                 }
-                let jpeg = match std::fs::read(&path) {
-                    Ok(j) => j,
-                    // A Rest file stays cached; only its colors are missing this time.
-                    Err(_) if !want_tile => {
-                        return Made {
-                            result: Ok(None),
-                            colors: None,
-                            colors_decoded: false,
-                        };
-                    }
-                    Err(e) => return Made::err(e.to_string()),
-                };
-                let (colors, colors_decoded) = match colors {
-                    Some(c) => (Some(c), false),
-                    None => (colors_from_jpeg(cache.as_deref_mut(), &key, &jpeg), true),
-                };
-                let result = if want_tile {
-                    tile_from_jpeg(&jpeg).map(Some)
-                } else {
-                    Ok(None)
-                };
+                // A Rest file stays cached; on a failed read only its colors are missing.
+                let colors = std::fs::read(&path)
+                    .ok()
+                    .and_then(|jpeg| colors_from_jpeg(cache.as_deref_mut(), &key, &jpeg));
                 return Made {
-                    result,
+                    result: Ok(None),
                     colors,
-                    colors_decoded,
+                    colors_decoded: true,
+                    colors_later: None,
                 };
             }
             Lookup::Failed => return Made::err("previously failed"),
@@ -537,22 +602,22 @@ fn make_tile(mut cache: Option<&mut Cache>, job: &PreviewJob, tier: Tier) -> Mad
             {
                 eprintln!("dv: could not cache {}: {e}", job.entry.rel_path.display());
             }
-            let (colors, colors_decoded) = match cache.as_deref().and_then(cached_colors) {
-                Some(c) => (Some(c), false),
-                None => (
-                    colors_from_jpeg(cache.as_deref_mut(), &key, &thumb.jpeg),
-                    true,
-                ),
-            };
-            let result = if want_tile {
-                tile_from_jpeg(&thumb.jpeg).map(Some)
-            } else {
-                Ok(None)
-            };
+            if want_tile {
+                return Made::tile(tile_from_jpeg(&thumb.jpeg).map(Some), thumb.jpeg);
+            }
+            let (colors, colors_decoded) =
+                match cache.as_deref().and_then(|c| lookup_colors(c, &key)) {
+                    Some(c) => (Some(c), false),
+                    None => (
+                        colors_from_jpeg(cache.as_deref_mut(), &key, &thumb.jpeg),
+                        true,
+                    ),
+                };
             Made {
-                result,
+                result: Ok(None),
                 colors,
                 colors_decoded,
+                colors_later: None,
             }
         }
         Err(e) => {
@@ -574,17 +639,27 @@ fn colors_from_jpeg(
     key: &FileKey,
     jpeg: &[u8],
 ) -> Option<[ColorSlot; SLOTS]> {
+    let colors = decode_colors(jpeg)?;
+    store_colors(cache, key, &colors);
+    Some(colors)
+}
+
+/// Dominant colors from a 64 px decode of a thumb JPEG; `None` when it does not decode.
+fn decode_colors(jpeg: &[u8]) -> Option<[ColorSlot; SLOTS]> {
     let (w, h, rgba) = tile_rgba(jpeg, COLOR_LONG_EDGE).ok()?;
-    let colors = dominant_colors(&rgba, w, h);
+    Some(dominant_colors(&rgba, w, h))
+}
+
+/// Stores `colors` in the cache when there is one; a failure is logged, not fatal.
+fn store_colors(cache: Option<&mut Cache>, key: &FileKey, colors: &[ColorSlot; SLOTS]) {
     if let Some(c) = cache
-        && let Err(e) = c.colors_store(key.serial, key.rel_path, key.size, key.modified, &colors)
+        && let Err(e) = c.colors_store(key.serial, key.rel_path, key.size, key.modified, colors)
     {
         eprintln!(
             "dv: could not cache colors of {}: {e}",
             key.rel_path.display()
         );
     }
-    Some(colors)
 }
 
 /// True when `e` is a verdict on the file itself, worth remembering as failed. An IO error
@@ -643,7 +718,8 @@ mod tests {
         }
     }
 
-    fn collect(rx: &mpsc::Receiver<PreviewMsg>, n: usize) -> Vec<PreviewMsg> {
+    /// The next `n` messages of any kind, in arrival order.
+    fn collect_all(rx: &mpsc::Receiver<PreviewMsg>, n: usize) -> Vec<PreviewMsg> {
         let mut out = Vec::new();
         let deadline = Instant::now() + Duration::from_secs(20);
         while out.len() < n && Instant::now() < deadline {
@@ -652,6 +728,88 @@ mod tests {
             }
         }
         out
+    }
+
+    /// The next `n` tile messages; the colors-only messages that follow Demand and Picks
+    /// tiles are skipped.
+    fn collect(rx: &mpsc::Receiver<PreviewMsg>, n: usize) -> Vec<PreviewMsg> {
+        let mut out = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while out.len() < n && Instant::now() < deadline {
+            if let Ok(m) = rx.recv_timeout(Duration::from_millis(200))
+                && !m.colors_only
+            {
+                out.push(m);
+            }
+        }
+        out
+    }
+
+    /// True when no tile message arrives within 300 ms (colors-only messages are skipped).
+    fn no_more_tiles(rx: &mpsc::Receiver<PreviewMsg>) -> bool {
+        let deadline = Instant::now() + Duration::from_millis(300);
+        while let Some(left) = deadline.checked_duration_since(Instant::now()) {
+            match rx.recv_timeout(left) {
+                Ok(m) if m.colors_only => continue,
+                Ok(_) => return false,
+                Err(_) => return true,
+            }
+        }
+        true
+    }
+
+    #[test]
+    fn a_tile_message_comes_before_its_colors_message() {
+        let drive = tempfile::tempdir().unwrap();
+        let cache_dir = tempfile::tempdir().unwrap();
+        std::fs::write(drive.path().join("p.jpg"), jpg_bytes(800, 600)).unwrap();
+        std::fs::write(drive.path().join("d.jpg"), jpg_bytes(600, 800)).unwrap();
+        let wake: Wake = Arc::new(|| {});
+        // Twice: a cache miss (colors decoded), then a cache hit (colors looked up).
+        for round in 0..2 {
+            let (tx, rx) = mpsc::channel();
+            let pipe = Pipeline::start(cache_dir.path().to_path_buf(), 1, tx, wake.clone());
+            pipe.pause_for_test();
+            pipe.submit(
+                Tier::Picks,
+                vec![job(drive.path(), "p.jpg", FileKind::Photo)],
+            );
+            pipe.submit(
+                Tier::Demand,
+                vec![job(drive.path(), "d.jpg", FileKind::Photo)],
+            );
+            pipe.resume_for_test();
+            let msgs = collect_all(&rx, 4);
+            let decodes = pipe.shared.color_decodes.load(Ordering::SeqCst);
+            pipe.shutdown();
+            let seen: Vec<(&str, Tier, bool)> = msgs
+                .iter()
+                .map(|m| (m.rel_path.to_str().unwrap(), m.tier, m.colors_only))
+                .collect();
+            assert_eq!(
+                seen,
+                [
+                    ("d.jpg", Tier::Demand, false),
+                    ("d.jpg", Tier::Demand, true),
+                    ("p.jpg", Tier::Picks, false),
+                    ("p.jpg", Tier::Picks, true),
+                ],
+                "round {round}"
+            );
+            for m in &msgs {
+                if m.colors_only {
+                    assert!(m.colors.is_some_and(|c| c[0].weight > 0.9));
+                } else {
+                    assert!(matches!(m.result, Ok(Some(_))), "the tile itself");
+                    assert_eq!(m.colors, None, "the tile does not wait on colors");
+                }
+            }
+            assert_eq!(decodes, if round == 0 { 2 } else { 0 }, "round {round}");
+        }
+        // The colors were stored after they were sent.
+        let cache = Cache::open(cache_dir.path()).unwrap();
+        let p = job(drive.path(), "p.jpg", FileKind::Photo);
+        assert!(lookup_colors(&cache, &file_key(&p)).is_some());
     }
 
     #[test]
@@ -690,8 +848,9 @@ mod tests {
             assert_eq!(tile.rgba.len(), (tile.width * tile.height * 4) as usize);
         }
         pipe.shutdown();
-        // Shutdown joined the workers, so each post-send wake has run.
-        assert_eq!(wakes.load(Ordering::SeqCst), 2);
+        // Shutdown joined the workers, so each post-send wake has run: a tile and a colors
+        // message per pick.
+        assert_eq!(wakes.load(Ordering::SeqCst), 4);
 
         let cache = Cache::open(cache_dir.path()).unwrap();
         assert_eq!(cache.count(0xF00D_CAFE).unwrap(), (2, 0));
@@ -734,12 +893,17 @@ mod tests {
             Tier::Rest,
             vec![job(drive.path(), "rest.jpg", FileKind::Photo)],
         );
-        let msgs = collect(&rx, 2);
-        assert_eq!(msgs.len(), 2);
+        let msgs = collect_all(&rx, 3);
+        assert_eq!(msgs.len(), 3);
         assert!(matches!(msgs[0].result, Ok(Some(_))));
-        assert!(matches!(msgs[1].result, Ok(None)));
+        assert!(msgs[1].colors_only, "the pick's colors follow its tile");
+        assert!(matches!(msgs[2].result, Ok(None)));
+        assert!(!msgs[2].colors_only, "Rest carries its colors itself");
         let mut first_rest = None;
-        for m in &msgs {
+        for m in msgs
+            .iter()
+            .filter(|m| m.tier == Tier::Rest || m.colors_only)
+        {
             let c = m.colors.expect("colors for every tier");
             assert!((weight_sum(&c) - 1.0).abs() < 0.01, "{c:?}");
             // The test photo is one green: the main slot holds nearly everything.
@@ -1023,10 +1187,7 @@ mod tests {
             "demand carries a tile"
         );
         assert_eq!(msgs[1].rel_path, PathBuf::from("a.jpg"));
-        assert!(
-            rx.recv_timeout(Duration::from_millis(300)).is_err(),
-            "the duplicate demand job never ran"
-        );
+        assert!(no_more_tiles(&rx), "the duplicate demand job never ran");
         // Once taken, the key may be queued again.
         pipe.pause_for_test();
         pipe.submit(
@@ -1149,10 +1310,7 @@ mod tests {
         let msgs = collect(&rx, 1);
         assert_eq!(msgs[0].tier, Tier::Picks);
         assert!(matches!(msgs[0].result, Ok(Some(_))));
-        assert!(
-            rx.recv_timeout(Duration::from_millis(300)).is_err(),
-            "the file ran once"
-        );
+        assert!(no_more_tiles(&rx), "the file ran once");
         pipe.shutdown();
     }
 

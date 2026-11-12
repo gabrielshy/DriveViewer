@@ -116,6 +116,8 @@ $scriptJson = 'target\accept-dragout-app-events.json'
 $out = 'target\accept-dragout-app.out'
 $err = 'target\accept-dragout-app.err'
 $failed = $false
+$pressed = $false
+$shot = $null
 function Fail($msg) { Write-Host "FAIL: $msg" -ForegroundColor Red; $script:failed = $true }
 
 function Run-Headless([string]$name, [double]$at, $events) {
@@ -297,7 +299,7 @@ try {
     [DvApp]::Up($cx, $cy)
     Start-Sleep -Seconds 2
     [DvApp]::Move($sx, $sy); Start-Sleep -Milliseconds 300
-    [DvApp]::Down($sx, $sy); Start-Sleep -Milliseconds 120
+    [DvApp]::Down($sx, $sy); $pressed = $true; Start-Sleep -Milliseconds 120
     foreach ($k in 1..4) { [DvApp]::Move($sx + 5 * $k, $sy); Start-Sleep -Milliseconds 40 }
     $fx = $sx + 20
     foreach ($k in 1..20) {
@@ -305,17 +307,17 @@ try {
         Start-Sleep -Milliseconds 40
     }
     foreach ($k in 1..5) { [DvApp]::Move($tx + ($k % 2), $ty); Start-Sleep -Milliseconds 60 }
-    # What sits under the drop point (DirectUIHWND is Explorer's file view), and a screenshot.
+    # What sits under the drop point (DirectUIHWND is Explorer's file view), and a screenshot
+    # held in memory: it is saved only when the run fails (it shows the whole desktop).
     Write-Host ("drop point {0},{1}: window class {2}" -f $tx, $ty, [DvApp]::ClassAt($tx, $ty))
     try {
         Add-Type -AssemblyName System.Drawing
-        $bmp = New-Object System.Drawing.Bitmap ([DvApp]::GetSystemMetrics(0)), ([DvApp]::GetSystemMetrics(1))
-        $g = [System.Drawing.Graphics]::FromImage($bmp)
-        $g.CopyFromScreen(0, 0, 0, 0, $bmp.Size)
-        $bmp.Save((Join-Path $repo 'target\accept-dragout-app-drop.png'))
-        $g.Dispose(); $bmp.Dispose()
+        $shot = New-Object System.Drawing.Bitmap ([DvApp]::GetSystemMetrics(0)), ([DvApp]::GetSystemMetrics(1))
+        $g = [System.Drawing.Graphics]::FromImage($shot)
+        $g.CopyFromScreen(0, 0, 0, 0, $shot.Size)
+        $g.Dispose()
     } catch { Write-Host "  (no screenshot: $($_.Exception.Message))" }
-    [DvApp]::Up($tx, $ty)
+    [DvApp]::Up($tx, $ty); $pressed = $false
     $mouseSeconds = $mouse.Elapsed.TotalSeconds
     [DvApp]::SetCursorPos($cursor.X, $cursor.Y) | Out-Null
     Write-Host ("mouse interaction: {0:N1} s" -f $mouseSeconds)
@@ -353,6 +355,13 @@ try {
 } catch {
     Fail $_.Exception.Message
 } finally {
+    # A run that died between press and release would leave the button down and an OLE drag
+    # live on the desktop: release it over the app's own tile, which accepts no drop.
+    if ($pressed) { [DvApp]::Up($sx, $sy); Write-Host 'released the button left down mid-drag' }
+    if ($shot) {
+        if ($failed) { try { $shot.Save((Join-Path $repo 'target\accept-dragout-app-drop.png')) } catch {} }
+        $shot.Dispose()
+    }
     [DvApp]::SetCursorPos($cursor.X, $cursor.Y) | Out-Null
     if ($shellWindow) { try { $shellWindow.Quit() } catch {} }
     if ($proc -and -not $proc.HasExited) {

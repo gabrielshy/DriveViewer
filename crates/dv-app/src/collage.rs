@@ -1,6 +1,7 @@
 //! The collage: an ordered set of files gathered from any drive, to drag out together or copy
 //! as paths. Pure: no threads, no disk.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use dv_cache::path_key;
@@ -14,6 +15,8 @@ use crate::state::{ScanStatus, State};
 pub struct Collage {
     items: Vec<(u32, PathBuf)>,
     sizes: Vec<u64>,
+    /// `(serial, path_key)` of every item, so `contains` (asked per tile per frame) is O(1).
+    keys: HashSet<(u32, String)>,
 }
 
 impl Collage {
@@ -21,16 +24,9 @@ impl Collage {
         Collage::default()
     }
 
-    fn position(&self, serial: u32, rel_path: &Path) -> Option<usize> {
-        let key = path_key(rel_path);
-        self.items
-            .iter()
-            .position(|(s, p)| *s == serial && path_key(p) == key)
-    }
-
     /// Adds the file at the end; false when it is already in.
     pub fn add(&mut self, serial: u32, rel_path: &Path, size: u64) -> bool {
-        if self.contains(serial, rel_path) {
+        if !self.keys.insert((serial, path_key(rel_path))) {
             return false;
         }
         self.items.push((serial, rel_path.to_path_buf()));
@@ -40,14 +36,19 @@ impl Collage {
 
     /// False when the file was not in.
     pub fn remove(&mut self, serial: u32, rel_path: &Path) -> bool {
-        match self.position(serial, rel_path) {
-            Some(i) => {
-                self.items.remove(i);
-                self.sizes.remove(i);
-                true
-            }
-            None => false,
+        let key = path_key(rel_path);
+        if !self.keys.remove(&(serial, key.clone())) {
+            return false;
         }
+        if let Some(i) = self
+            .items
+            .iter()
+            .position(|(s, p)| *s == serial && path_key(p) == key)
+        {
+            self.items.remove(i);
+            self.sizes.remove(i);
+        }
+        true
     }
 
     /// Adds the file, or removes it when it is in. True when it is in afterwards.
@@ -62,10 +63,19 @@ impl Collage {
     pub fn clear(&mut self) {
         self.items.clear();
         self.sizes.clear();
+        self.keys.clear();
     }
 
     pub fn contains(&self, serial: u32, rel_path: &Path) -> bool {
-        self.position(serial, rel_path).is_some()
+        self.keys.contains(&(serial, path_key(rel_path)))
+    }
+
+    /// Items on connected drives (the ones `bytes` and `absolute_paths` count).
+    pub fn online_count(&self, s: &State) -> usize {
+        self.items
+            .iter()
+            .filter(|(serial, _)| s.is_connected(*serial))
+            .count()
     }
 
     pub fn len(&self) -> usize {

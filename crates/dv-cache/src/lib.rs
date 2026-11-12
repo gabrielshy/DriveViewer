@@ -123,6 +123,9 @@ fn migrate(dir: &Path, db: &Connection) -> Result<(), CacheError> {
         )?;
         if has_files {
             db.execute("DELETE FROM files", [])?;
+            // Colors are made from the thumbnails, so they go with them (an older database may
+            // not have the table yet; the schema below makes it again).
+            db.execute("DROP TABLE IF EXISTS colors", [])?;
             let thumbs = dir.join("thumbs");
             match fs::remove_dir_all(&thumbs) {
                 Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
@@ -427,46 +430,75 @@ impl Cache {
         Ok((seen == (1 << SLOTS) - 1).then_some(out))
     }
 
-    /// Every file's colors on one drive, keyed by `path_key` (lowercase, backslashes). Whether
-    /// a row's size and modified time still match is not checked here: the caller filters
-    /// against its current tree.
-    pub fn colors_for_drive(
-        &self,
-        serial: u32,
-    ) -> Result<Vec<(PathBuf, [ColorSlot; SLOTS])>, CacheError> {
+    /// Every file's colors on one drive, keyed by `path_key` (lowercase, backslashes), with the
+    /// size and modified time they were made for. Whether those still match is not checked
+    /// here: the caller compares them with its current tree (`ColorRow::matches`).
+    pub fn colors_for_drive(&self, serial: u32) -> Result<Vec<ColorRow>, CacheError> {
         let mut stmt = self.db.prepare(
-            "SELECT rel_key, slot, l, a, b, weight FROM colors
+            "SELECT rel_key, size, modified_ns, slot, l, a, b, weight FROM colors
              WHERE drive_serial = ?1 ORDER BY rel_key, slot",
         )?;
         let rows = stmt.query_map(params![serial as i64], |r| {
             let key: String = r.get(0)?;
-            let (i, slot) = slot_row_at(r, 1)?;
-            Ok((key, i, slot))
+            let size: i64 = r.get(1)?;
+            let modified_ns: i64 = r.get(2)?;
+            let (i, slot) = slot_row_at(r, 3)?;
+            Ok((key, size as u64, modified_ns, i, slot))
         })?;
-        let mut out: Vec<(PathBuf, [ColorSlot; SLOTS])> = Vec::new();
-        let mut current: Option<(String, [ColorSlot; SLOTS], usize)> = None;
+        let mut out: Vec<ColorRow> = Vec::new();
+        let mut current: Option<(ColorRow, usize)> = None;
         let full = (1usize << SLOTS) - 1;
         for row in rows {
-            let (key, i, slot) = row?;
+            let (key, size, modified_ns, i, slot) = row?;
             if i >= SLOTS {
                 continue;
             }
-            if current.as_ref().is_some_and(|(k, _, _)| *k != key)
-                && let Some((k, slots, seen)) = current.take()
+            if current
+                .as_ref()
+                .is_some_and(|(c, _)| c.key.as_os_str() != key.as_str())
+                && let Some((done, seen)) = current.take()
                 && seen == full
             {
-                out.push((PathBuf::from(k), slots));
+                out.push(done);
             }
-            let entry = current.get_or_insert((key, [EMPTY_SLOT; SLOTS], 0));
-            entry.1[i] = slot;
-            entry.2 |= 1 << i;
+            let entry = current.get_or_insert_with(|| {
+                (
+                    ColorRow {
+                        key: PathBuf::from(&key),
+                        size,
+                        modified_ns,
+                        slots: [EMPTY_SLOT; SLOTS],
+                    },
+                    0,
+                )
+            });
+            entry.0.slots[i] = slot;
+            entry.1 |= 1 << i;
         }
-        if let Some((k, slots, seen)) = current
+        if let Some((done, seen)) = current
             && seen == full
         {
-            out.push((PathBuf::from(k), slots));
+            out.push(done);
         }
         Ok(out)
+    }
+}
+
+/// One file's cached colors from `colors_for_drive`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ColorRow {
+    /// `path_key` of the file's drive-relative path.
+    pub key: PathBuf,
+    /// The size and modified time (Unix ns) of the file the colors were made from.
+    pub size: u64,
+    pub modified_ns: i64,
+    pub slots: [ColorSlot; SLOTS],
+}
+
+impl ColorRow {
+    /// True when the row was made from a file of this size and modified time.
+    pub fn matches(&self, size: u64, modified: SystemTime) -> bool {
+        self.size == size && self.modified_ns == ns(modified)
     }
 }
 
@@ -779,13 +811,20 @@ mod tests {
             .colors_store(8, Path::new("x.jpg"), 5, t, &slots(0.6))
             .unwrap();
         let all = cache.colors_for_drive(7).unwrap();
+        let rows: Vec<(PathBuf, [ColorSlot; SLOTS])> =
+            all.iter().map(|r| (r.key.clone(), r.slots)).collect();
         assert_eq!(
-            all,
+            rows,
             vec![
                 (PathBuf::from("trip\\a.arw"), slots(0.3)),
                 (PathBuf::from("trip\\b.jpg"), slots(0.5)),
             ]
         );
+        // Each row carries what it was made for, so a caller can drop stale ones.
+        assert!(all[0].matches(11, t));
+        assert!(!all[0].matches(10, t), "size");
+        assert!(!all[0].matches(11, t + Duration::from_secs(1)), "mtime");
+        assert!(all[1].matches(5, t));
         drop(cache);
         let cache = Cache::open(dir.path()).unwrap();
         assert_eq!(cache.colors_lookup(7, p, 11, t).unwrap(), Some(slots(0.3)));

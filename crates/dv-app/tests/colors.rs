@@ -247,6 +247,46 @@ fn empty_states() {
     ));
 }
 
+/// Distinct `cres-` tile keys (the result tiles' images) on screen.
+fn result_tiles(rt: &Runtime<State>) -> usize {
+    let mut keys = keys_with(rt, "cres-");
+    keys.sort();
+    keys.dedup();
+    keys.len()
+}
+
+#[test]
+fn the_grid_builds_a_bounded_number_of_tiles_for_240_hits() {
+    let mut s = indexed();
+    dv_app::open_colors(&mut s);
+    let first = s.color_hits[0].clone();
+    s.color_hits = (0..240)
+        .map(|i| {
+            let mut r = first.clone();
+            let rel = PathBuf::from(format!("Client Work\\Big\\IMG_{i:04}.jpg"));
+            r.file.rel_path = rel.clone();
+            r.hit.rel_path = rel;
+            r
+        })
+        .collect();
+    let mut rt = build(s);
+    rt.frame(0.016);
+    assert_eq!(rt.state.color_hits.len(), 240);
+    assert_eq!(result_tiles(&rt), 60);
+    assert!(rt.find("colors-count").is_some());
+    // The button sits below the fold; its handler is what a press runs.
+    assert!(rt.find("colors-show-more").is_some());
+    rt.update(|s, _tx| dv_app::state::show_more_colors(s));
+    rt.frame(0.016);
+    assert_eq!(result_tiles(&rt), 120);
+    rt.update(|s, _tx| dv_app::state::show_more_colors(s));
+    rt.frame(0.016);
+    // At the cap there is no further "Show more", only a note; 240 hits never build 240 tiles.
+    assert!(rt.find("colors-show-more").is_none());
+    assert!(rt.find("colors-capped").is_some());
+    assert_eq!(result_tiles(&rt), 120);
+}
+
 #[test]
 fn hex_parsing() {
     assert_eq!(parse_hex("#E0A043"), Some([0xE0, 0xA0, 0x43]));

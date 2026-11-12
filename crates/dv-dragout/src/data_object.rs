@@ -2,6 +2,7 @@
 
 use std::mem::ManuallyDrop;
 
+use windows::Win32::Foundation::GlobalFree;
 use windows::Win32::Foundation::{
     DV_E_FORMATETC, DV_E_TYMED, E_NOTIMPL, HGLOBAL, OLE_E_ADVISENOTSUPPORTED, S_OK,
 };
@@ -59,11 +60,14 @@ impl IDataObject_Impl for DataObject_Impl {
         // A fresh copy on every call: the caller owns it and frees it with ReleaseStgMedium.
         // SAFETY: a plain moveable allocation of the block's size.
         let global: HGLOBAL = unsafe { GlobalAlloc(GMEM_MOVEABLE, self.hdrop.len())? };
-        // SAFETY: `global` was just allocated with at least `hdrop.len()` bytes.
+        // SAFETY: `global` was just allocated with at least `hdrop.len()` bytes and nobody
+        // else holds it; on a failed lock it is freed here, since no caller will own it.
         unsafe {
             let at = GlobalLock(global) as *mut u8;
             if at.is_null() {
-                return Err(windows_core::Error::from_thread());
+                let err = windows_core::Error::from_thread();
+                let _ = GlobalFree(Some(global));
+                return Err(err);
             }
             std::ptr::copy_nonoverlapping(self.hdrop.as_ptr(), at, self.hdrop.len());
             let _ = GlobalUnlock(global);

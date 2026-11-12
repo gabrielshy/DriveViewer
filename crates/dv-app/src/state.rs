@@ -32,12 +32,19 @@ pub const DEMAND_CAP: usize = 600;
 pub const COLOR_LIMIT: usize = 240;
 /// Color results the grid shows before "Show all".
 pub const COLOR_PAGE: usize = 60;
-/// Color results whose tiles are requested (the first ones shown).
+/// Most color results the grid builds tiles for (each "Show more" adds `COLOR_PAGE`), and the
+/// results whose tiles are requested. The grid is not virtualized, so this bounds the per-frame
+/// tile work; further results are counted in the header but not shown.
 pub const COLOR_THUMBS: usize = 120;
 /// Pointer travel from the press, in points, before a drag-out starts.
 pub const DRAG_THRESHOLD: f32 = 6.0;
-/// How long the tray says "Copied" after a drop, in seconds.
-pub const COPIED_FLASH: f64 = 2.0;
+/// How long the tray shows the last drag's outcome ("Copied", skipped files, a failure), in
+/// seconds.
+pub const DRAG_NOTE_SECS: f64 = 3.0;
+/// Seconds (of `poll` clock) after which a drag that never reported back frees the drag slot.
+pub const DRAG_WATCHDOG_SECS: f64 = 60.0;
+/// The outcome the watchdog records.
+pub const DRAG_STUCK: &str = "the drag did not finish";
 
 /// Preview worker threads: one per logical core, clamped to 4..=16. JPGs stream through a
 /// 256 KiB buffer and a ~1.5 MB scaled output, so 16 workers cost about 2 MB each, far under
@@ -186,10 +193,13 @@ pub struct State {
     color_hex_seen: String,
     /// The latest search's results, best first, at most `COLOR_LIMIT`.
     pub color_hits: Vec<ColorResult>,
-    /// Results the Colors grid shows: `COLOR_PAGE`, or every hit after "Show all".
+    /// Results the Colors grid shows: `COLOR_PAGE`, plus `COLOR_PAGE` per "Show more", at most
+    /// `COLOR_THUMBS`.
     pub color_shown: usize,
     /// `poll` clock (seconds) of the last search, for the once-a-second refresh.
     color_query_at: Option<f64>,
+    /// Whether the index was empty when the Colors screen last looked (its empty text).
+    colors_empty_seen: bool,
     /// Files gathered for a drag or Copy paths.
     pub collage: Collage,
     /// The outcome of the last finished drag-out.
@@ -201,10 +211,14 @@ pub struct State {
     /// Drag outcomes from the drag thread; made by `setup`, or by the first drag without it.
     drag_rx: Option<Receiver<DragOutcome>>,
     drag_tx: Option<Sender<DragOutcome>>,
-    /// A `Copied` outcome arrived and `poll` has not stamped its flash yet.
+    /// Files handed to the running (or last) drag, for "N of M files were not available".
+    drag_requested: usize,
+    /// `poll` clock when `poll` first saw the running drag, for the watchdog.
+    drag_started_at: Option<f64>,
+    /// An outcome worth a tray note arrived and `poll` has not stamped its note yet.
     drag_fresh: bool,
-    /// `poll` clock until which the tray says "Copied".
-    copied_until: Option<f64>,
+    /// `poll` clock until which the tray shows the last outcome's note.
+    drag_note_until: Option<f64>,
     /// The text the last Copy paths put on the clipboard.
     pub copied_paths: Option<String>,
     /// Test-only: what `start_drag` would have handed to the drag thread.
@@ -769,6 +783,21 @@ fn load_colors(s: &mut State, serial: u32) {
     send_cache(s, CacheCmd::LoadColors { serial });
 }
 
+/// A file's colors from the pipeline, for a known drive. Only a new or changed entry marks the
+/// index dirty and the palette stale (re-delivered identical colors change nothing).
+fn insert_colors(
+    s: &mut State,
+    serial: u32,
+    rel_path: PathBuf,
+    c: [dv_preview::ColorSlot; dv_preview::SLOTS],
+) {
+    if s.drives.iter().any(|d| d.drive.serial == serial)
+        && s.color_index.insert(serial, rel_path, c)
+    {
+        note_color_insert(s);
+    }
+}
+
 /// Counts one color insert; under `DV_TIMING` logs the index size every 5,000.
 fn note_color_insert(s: &mut State) {
     s.color_inserts += 1;
@@ -779,10 +808,12 @@ fn note_color_insert(s: &mut State) {
     }
 }
 
-/// Cached colors for a drive: each row whose key matches a file in the drive's current tree is
-/// inserted under the tree's own path, unless the pipeline already delivered that file's colors
-/// (those are as new or newer). Rows for files no longer in the tree are ignored. Never true:
-/// nothing on screen shows the index yet.
+/// Cached colors for a drive: each row whose key matches a file in the drive's current tree,
+/// made for that file's current size and modified time, is inserted under the tree's own path,
+/// unless the pipeline already delivered that file's colors (those are as new or newer). Rows
+/// for files no longer in the tree, or for an older version of a file (a re-exported edit under
+/// the same name), are ignored: the pipeline makes fresh colors for those. Never true: the
+/// Colors screen re-searches on its own clock.
 pub fn apply_colors(s: &mut State, m: ColorsMsg) -> bool {
     let ColorsMsg::Loaded { serial, rows } = m;
     if rows.is_empty() {
@@ -796,9 +827,9 @@ pub fn apply_colors(s: &mut State, m: ColorsMsg) -> bool {
     else {
         return false;
     };
-    let mut by_key: HashMap<String, [dv_preview::ColorSlot; dv_preview::SLOTS]> = rows
+    let mut by_key: HashMap<String, dv_cache::ColorRow> = rows
         .into_iter()
-        .map(|(k, c)| (k.to_string_lossy().into_owned(), c))
+        .map(|r| (r.key.to_string_lossy().into_owned(), r))
         .collect();
     let files = tree
         .buckets
@@ -815,8 +846,10 @@ pub fn apply_colors(s: &mut State, m: ColorsMsg) -> bool {
         if by_key.is_empty() {
             break;
         }
-        if let Some(c) = by_key.remove(&path_key(&f.rel_path)) {
-            found.push((f.rel_path.clone(), c));
+        if let Some(row) = by_key.remove(&path_key(&f.rel_path))
+            && row.matches(f.size, f.modified)
+        {
+            found.push((f.rel_path.clone(), row.slots));
         }
     }
     for (rel, c) in found {
@@ -1291,6 +1324,7 @@ pub fn open_colors(s: &mut State) {
         s.color_hex_seen = hex;
     }
     s.color_shown = COLOR_PAGE;
+    s.colors_empty_seen = s.color_index.is_empty();
     run_color_query(s);
 }
 
@@ -1427,9 +1461,9 @@ pub fn set_main_only(s: &mut State, main_only: bool) {
     run_color_query(s);
 }
 
-/// "Show all": every result, and tiles for the first `COLOR_THUMBS`.
-pub fn show_all_colors(s: &mut State) {
-    s.color_shown = COLOR_LIMIT;
+/// "Show more": `COLOR_PAGE` more results, at most `COLOR_THUMBS`, and their tiles.
+pub fn show_more_colors(s: &mut State) {
+    s.color_shown = (s.color_shown + COLOR_PAGE).min(COLOR_THUMBS);
     if s.view == View::Colors {
         request_color_tiles(s);
     }
@@ -1466,6 +1500,8 @@ pub fn start_drag(s: &mut State, paths: Vec<PathBuf>) -> bool {
         return false;
     };
     s.drag_active = true;
+    s.drag_requested = paths.len();
+    s.drag_started_at = None;
     #[cfg(test)]
     {
         let _ = tx;
@@ -1519,22 +1555,43 @@ pub fn file_drag_paths(s: &State, serial: u32, rel_path: &Path) -> Vec<PathBuf> 
     live_path(s, serial, rel_path).into_iter().collect()
 }
 
-/// A drag's outcome: stored in `last_drag`, the drag slot freed; a `Copied` one makes `poll`
-/// show "Copied" on the tray. True (the tray may change).
+/// A drag's outcome: stored in `last_drag`, the drag slot freed; any outcome but `Cancelled`
+/// makes `poll` show its note on the tray for `DRAG_NOTE_SECS`. True (the tray may change).
 pub fn apply_drag(s: &mut State, outcome: DragOutcome) -> bool {
     if let DragOutcome::Failed(why) = &outcome {
         eprintln!("dv: drag-out failed: {why}");
     }
-    s.drag_fresh = outcome == DragOutcome::Copied;
+    s.drag_fresh = outcome != DragOutcome::Cancelled;
     s.last_drag = Some(outcome);
     s.drag_active = false;
+    s.drag_started_at = None;
     true
 }
 
+/// The tray's line for an outcome: "Copied", "N of M files were not available", or the
+/// failure text; `None` for a cancelled drag. `requested` is how many files the drag was given.
+pub fn drag_note_text(outcome: &DragOutcome, requested: usize) -> Option<String> {
+    match outcome {
+        DragOutcome::Copied { skipped: 0 } => Some("Copied".into()),
+        DragOutcome::Copied { skipped } => Some(format!(
+            "{skipped} of {} files were not available",
+            requested.max(*skipped)
+        )),
+        DragOutcome::Cancelled => None,
+        DragOutcome::Failed(why) => {
+            let mut c = why.chars();
+            c.next()
+                .map(|f| f.to_uppercase().chain(c).collect::<String>())
+        }
+    }
+}
+
 impl State {
-    /// The tray says "Copied" (for `COPIED_FLASH` seconds after a drop).
-    pub fn show_copied(&self) -> bool {
-        self.copied_until.is_some()
+    /// The note the tray shows for the last drag, while it shows (`DRAG_NOTE_SECS` after the
+    /// outcome arrived).
+    pub fn drag_note(&self) -> Option<String> {
+        self.drag_note_until?;
+        drag_note_text(self.last_drag.as_ref()?, self.drag_requested)
     }
 }
 
@@ -1950,8 +2007,28 @@ pub fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     let mut changed = drain(s);
     maybe_palette(s, now);
     changed |= poll_colors(s, now, tx);
-    changed |= poll_copied(s, now, tx);
+    changed |= poll_drag_watchdog(s, now, tx);
+    changed |= poll_drag_note(s, now, tx);
     start_waiting_hashing(s) | changed
+}
+
+/// The last resort against a drag that never reports back (a hung drop target): `poll` stamps
+/// the running drag's start, and `DRAG_WATCHDOG_SECS` later frees the drag slot and records
+/// `Failed(DRAG_STUCK)`. A late outcome from the drag thread still lands afterwards. True when
+/// it fired.
+fn poll_drag_watchdog(s: &mut State, now: f64, tx: &mut Tx) -> bool {
+    if !s.drag_active {
+        s.drag_started_at = None;
+        return false;
+    }
+    let started = *s.drag_started_at.get_or_insert(now);
+    let left = DRAG_WATCHDOG_SECS - (now - started);
+    if left > 0.0 {
+        tx.wake_after(Duration::from_secs_f64(left));
+        return false;
+    }
+    eprintln!("dv: drag-out did not report back in {DRAG_WATCHDOG_SECS} s; freeing the drag slot");
+    apply_drag(s, DragOutcome::Failed(DRAG_STUCK.into()))
 }
 
 /// The Colors screen's share of `poll`: a hex field whose text changed searches when it parses
@@ -1961,36 +2038,40 @@ fn poll_colors(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     if s.view != View::Colors {
         return false;
     }
+    // The empty-index text depends on the index alone, not on the hits.
+    let empty = s.color_index.is_empty();
+    let flipped = s.colors_empty_seen != empty;
+    s.colors_empty_seen = empty;
     if s.color_hex.text != s.color_hex_seen && apply_hex(s) {
         s.color_query_at = Some(now);
         return true;
     }
     if !s.colors_dirty {
-        return false;
+        return flipped;
     }
     if let Some(at) = s.color_query_at
         && now - at < 1.0
     {
         tx.wake_after(Duration::from_secs_f64(1.0 - (now - at)));
-        return false;
+        return flipped;
     }
     let before = s.color_hits.clone();
     run_color_query(s);
     s.color_query_at = Some(now);
-    s.color_hits != before
+    s.color_hits != before || flipped
 }
 
-/// Stamps the "Copied" flash when a drop arrived and ends it after `COPIED_FLASH` seconds.
-fn poll_copied(s: &mut State, now: f64, tx: &mut Tx) -> bool {
+/// Stamps the tray note when an outcome arrived and ends it after `DRAG_NOTE_SECS`.
+fn poll_drag_note(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     if s.drag_fresh {
         s.drag_fresh = false;
-        s.copied_until = Some(now + COPIED_FLASH);
-        tx.wake_after(Duration::from_secs_f64(COPIED_FLASH));
+        s.drag_note_until = Some(now + DRAG_NOTE_SECS);
+        tx.wake_after(Duration::from_secs_f64(DRAG_NOTE_SECS));
         return true;
     }
-    match s.copied_until {
+    match s.drag_note_until {
         Some(t) if now >= t => {
-            s.copied_until = None;
+            s.drag_note_until = None;
             true
         }
         _ => false,
@@ -2042,10 +2123,14 @@ fn drain(s: &mut State) -> bool {
         }
     }
     if let Some(palette) = s.palette_rx.as_ref().and_then(|r| r.try_iter().last()) {
-        // The palette shows only on the Colors screen.
-        changed |= s.view == View::Colors && s.palette != palette;
-        s.palette = palette;
         s.palette_running = false;
+        // An empty reply from a non-empty index is a worker that failed: keep the old palette;
+        // the next index change makes a new run due.
+        if !(palette.is_empty() && !s.color_index.is_empty()) {
+            // The palette shows only on the Colors screen.
+            changed |= s.view == View::Colors && s.palette != palette;
+            s.palette = palette;
+        }
     }
     if let Some(drx) = s.drag_rx.as_ref() {
         let pending: Vec<DragOutcome> = drx.try_iter().collect();
@@ -2057,6 +2142,13 @@ fn drain(s: &mut State) -> bool {
 }
 
 fn apply_preview(s: &mut State, m: PreviewMsg) -> bool {
+    if m.colors_only {
+        if let Some(c) = m.colors {
+            insert_colors(s, m.serial, m.rel_path, c);
+        }
+        // Not a visible change by itself: the Colors screen re-searches on its own clock.
+        return false;
+    }
     #[cfg(test)]
     s.preview_order.push(m.rel_path.clone());
     if m.tier == Tier::Picks
@@ -2082,12 +2174,9 @@ fn apply_preview(s: &mut State, m: PreviewMsg) -> bool {
             m.rel_path.display()
         );
     }
-    if let Some(c) = m.colors
-        && s.drives.iter().any(|d| d.drive.serial == m.serial)
-    {
-        // Not a visible change by itself: no screen shows the index yet.
-        s.color_index.insert(m.serial, m.rel_path.clone(), c);
-        note_color_insert(s);
+    if let Some(c) = m.colors {
+        // Not a visible change by itself: the Colors screen re-searches on its own clock.
+        insert_colors(s, m.serial, m.rel_path.clone(), c);
     }
     let key = (m.serial, m.rel_path);
     if !s.thumbs.contains_key(&key) {
@@ -2745,6 +2834,7 @@ mod tests {
             tier: Tier::Rest,
             result: Err("nope".into()),
             colors: None,
+            colors_only: false,
         })
         .unwrap();
         assert!(
@@ -2761,6 +2851,7 @@ mod tests {
             tier,
             result,
             colors: None,
+            colors_only: false,
         }
     }
 
@@ -2773,6 +2864,110 @@ mod tests {
         })
     }
 
+    /// A cached color row for `rel`, made for the size and modified time it has in the
+    /// fixture's tree (or for `size` 1 and the epoch when the tree lacks it), with the size and
+    /// modified time then shifted by `dsize` and `dns`.
+    fn color_row(
+        s: &State,
+        rel: &Path,
+        slots: [dv_preview::ColorSlot; dv_preview::SLOTS],
+        dsize: u64,
+        dns: i64,
+    ) -> dv_cache::ColorRow {
+        let f = s.drives[0].tree.as_ref().and_then(|t| {
+            t.buckets
+                .iter()
+                .flat_map(|b| b.projects.iter().flat_map(|p| p.files.iter()))
+                .find(|f| f.rel_path == rel)
+                .cloned()
+        });
+        let (size, modified) = f
+            .map(|f| (f.size, f.modified))
+            .unwrap_or((1, std::time::UNIX_EPOCH));
+        let ns = modified
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos() as i64;
+        dv_cache::ColorRow {
+            key: PathBuf::from(path_key(rel)),
+            size: size + dsize,
+            modified_ns: ns + dns,
+            slots,
+        }
+    }
+
+    #[test]
+    fn stale_color_rows_are_not_installed() {
+        let mut s = State::default();
+        fixture(&mut s);
+        let file =
+            |i: u32| PathBuf::from(format!("Gym\\Gym Edit Footage\\Gym Edit Footage-{i}.jpg"));
+        let rows = vec![
+            color_row(&s, &file(1), slots(0.1), 0, 0),
+            color_row(&s, &file(2), slots(0.2), 1, 0),
+            color_row(&s, &file(3), slots(0.3), 0, 1_000_000_000),
+            color_row(
+                &s,
+                Path::new("Gym\\Gym Edit Footage\\gone.jpg"),
+                slots(0.4),
+                0,
+                0,
+            ),
+        ];
+        apply_colors(
+            &mut s,
+            ColorsMsg::Loaded {
+                serial: 0xF00D_CAFE,
+                rows,
+            },
+        );
+        assert_eq!(s.color_index.get(0xF00D_CAFE, &file(1)), Some(&slots(0.1)));
+        assert!(
+            !s.color_index.contains(0xF00D_CAFE, &file(2)),
+            "size changed"
+        );
+        assert!(
+            !s.color_index.contains(0xF00D_CAFE, &file(3)),
+            "mtime changed"
+        );
+        assert!(
+            !s.color_index
+                .contains(0xF00D_CAFE, Path::new("Gym\\Gym Edit Footage\\gone.jpg")),
+            "not in the tree"
+        );
+        assert_eq!(s.color_index.len(), 1);
+    }
+
+    #[test]
+    fn identical_colors_again_do_not_dirty_the_index() {
+        let mut s = State::default();
+        fixture(&mut s);
+        let mut m = msg("x", Tier::Demand, Ok(None));
+        m.serial = 0xF00D_CAFE;
+        m.rel_path = PathBuf::from("Gym\\Gym Edit Footage\\Gym Edit Footage-1.jpg");
+        m.colors = Some(slots(0.4));
+        m.colors_only = true;
+        let again = PreviewMsg {
+            serial: m.serial,
+            rel_path: m.rel_path.clone(),
+            tier: m.tier,
+            result: Ok(None),
+            colors: m.colors,
+            colors_only: true,
+        };
+        assert!(!apply_preview(&mut s, m), "colors alone redraw nothing");
+        assert!(s.colors_dirty && s.palette_stale);
+        assert_eq!(s.color_index.len(), 1);
+        s.colors_dirty = false;
+        s.palette_stale = false;
+        apply_preview(&mut s, again);
+        assert!(
+            !s.colors_dirty && !s.palette_stale,
+            "same colors: nothing to redo"
+        );
+        assert!(s.thumbs.values().all(|t| !matches!(t, ThumbState::Failed)));
+    }
+
     #[test]
     fn loaded_colors_seed_only_files_in_the_tree_under_their_tree_case() {
         let mut s = State::default();
@@ -2780,9 +2975,9 @@ mod tests {
         let a = PathBuf::from("Gym\\Gym Edit Footage\\Gym Edit Footage-1.jpg");
         let b = PathBuf::from("Gym\\Gym Edit Footage\\Gym Edit Footage-2.jpg");
         let rows = vec![
-            (PathBuf::from(path_key(&a)), slots(0.1)),
-            (PathBuf::from(path_key(&b)), slots(0.2)),
-            (PathBuf::from("gym\\gone.jpg"), slots(0.3)),
+            color_row(&s, &a, slots(0.1), 0, 0),
+            color_row(&s, &b, slots(0.2), 0, 0),
+            color_row(&s, Path::new("gym\\gone.jpg"), slots(0.3), 0, 0),
         ];
         // The pipeline already delivered b: its fresher colors stay.
         let mut fresh_b = msg("x", Tier::Rest, Ok(None));
@@ -4363,7 +4558,7 @@ mod tests {
         assert!(drain(&mut s));
         assert_eq!(s.last_drag, Some(DragOutcome::Cancelled));
         assert!(!s.drag_active);
-        assert!(!s.show_copied());
+        assert_eq!(s.drag_note(), None);
         // A disconnected drive's file drags nothing.
         s.drives[0].status = ScanStatus::Disconnected;
         drag_phase(&mut s, Phase::Down, 0.0, 0.0, paths);
@@ -4374,17 +4569,72 @@ mod tests {
     }
 
     #[test]
-    fn a_copied_drop_shows_copied_for_two_seconds() {
+    fn a_copied_drop_shows_copied_for_three_seconds() {
         let mut s = State::default();
         fixture(&mut s);
         let mut tx = Tx::default();
-        assert!(apply_drag(&mut s, DragOutcome::Copied));
+        assert!(apply_drag(&mut s, DragOutcome::Copied { skipped: 0 }));
         assert!(poll(&mut s, 10.0, &mut tx));
-        assert!(s.show_copied());
-        assert!(!poll(&mut s, 11.5, &mut tx));
-        assert!(s.show_copied());
-        assert!(poll(&mut s, 12.0, &mut tx));
-        assert!(!s.show_copied());
+        assert_eq!(s.drag_note().as_deref(), Some("Copied"));
+        assert!(!poll(&mut s, 12.5, &mut tx));
+        assert_eq!(s.drag_note().as_deref(), Some("Copied"));
+        assert!(poll(&mut s, 13.0, &mut tx));
+        assert_eq!(s.drag_note(), None);
+    }
+
+    #[test]
+    fn the_tray_notes_skipped_files_and_failures_but_not_a_cancel() {
+        assert_eq!(
+            drag_note_text(&DragOutcome::Copied { skipped: 2 }, 5).as_deref(),
+            Some("2 of 5 files were not available")
+        );
+        assert_eq!(
+            drag_note_text(&DragOutcome::Failed("files are not available".into()), 3).as_deref(),
+            Some("Files are not available")
+        );
+        assert_eq!(drag_note_text(&DragOutcome::Cancelled, 3), None);
+        // Through the state: a drag of 3 files where one was gone.
+        let mut s = State::default();
+        fixture(&mut s);
+        let mut tx = Tx::default();
+        assert!(start_drag(
+            &mut s,
+            vec!["F:\\a.jpg".into(), "F:\\b.jpg".into(), "F:\\c.jpg".into()]
+        ));
+        s.drag_tx
+            .as_ref()
+            .unwrap()
+            .send(DragOutcome::Copied { skipped: 1 })
+            .unwrap();
+        assert!(poll(&mut s, 1.0, &mut tx));
+        assert_eq!(
+            s.drag_note().as_deref(),
+            Some("1 of 3 files were not available")
+        );
+        // A cancel shows nothing new.
+        assert!(apply_drag(&mut s, DragOutcome::Cancelled));
+        assert_eq!(s.drag_note(), None);
+        poll(&mut s, 2.0, &mut tx);
+        assert_eq!(s.drag_note(), None);
+    }
+
+    #[test]
+    fn the_watchdog_frees_a_drag_that_never_reports_back() {
+        let mut s = State::default();
+        fixture(&mut s);
+        let mut tx = Tx::default();
+        assert!(start_drag(&mut s, vec![PathBuf::from("F:\\a.jpg")]));
+        assert!(!poll(&mut s, 100.0, &mut tx), "stamps the start");
+        assert!(!poll(&mut s, 159.0, &mut tx), "59 s: still running");
+        assert!(s.drag_active);
+        assert!(poll(&mut s, 160.0, &mut tx), "60 s: freed");
+        assert!(!s.drag_active);
+        assert_eq!(s.last_drag, Some(DragOutcome::Failed(DRAG_STUCK.into())));
+        assert_eq!(s.drag_note().as_deref(), Some("The drag did not finish"));
+        // The slot is free again: the next press can drag.
+        assert!(start_drag(&mut s, vec![PathBuf::from("F:\\b.jpg")]));
+        assert!(!poll(&mut s, 161.0, &mut tx));
+        assert!(s.drag_active, "a new drag gets its own 60 s");
     }
 
     #[test]
