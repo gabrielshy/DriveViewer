@@ -33,6 +33,11 @@ warm:
 accept:
     powershell -ExecutionPolicy Bypass -File tests/acceptance/subst-arrival.ps1
 
+# Background launch (no window), a `subst` drive raising the window, close to tray, a second
+# launch bringing it back, and a clean quit through `driveviewer://quit`. About 25 s.
+accept-background:
+    powershell -ExecutionPolicy Bypass -File tests/acceptance/background.ps1
+
 # Project screen and stars on the real drive (F:, the 4TB SanDisk): opens Dance Night, stars two
 # RAW files, checks they lead the picks and the Starred screen after a restart, then unstars them.
 # About five minutes. Exits 2 when F: is not attached.

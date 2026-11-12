@@ -1,5 +1,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant};
 
@@ -11,7 +13,7 @@ use dv_scan::{
     Bucket, Date, FileEntry, FileKind, PICKS, Progress, Project, ScanMsg, Stats, Tree,
     contact_sheet_picks, hash_candidates, scan_in_background,
 };
-use rune::{Image, ImageCache, TextEdit, Tx, Waker};
+use rune::{AppHandle, Image, ImageCache, TextEdit, Tx, Waker};
 
 use crate::cache_ops::{CacheCmd, CacheOps, ColorsMsg, Replies, SettingsMsg, StarsMsg};
 use crate::collage::{Collage, live_path};
@@ -274,6 +276,116 @@ impl State {
     }
 }
 
+/// The running app's handle, set by `main` for a windowed run only: tests and headless runs
+/// (`--snap`, `--tree`, `--script`) never set it, so nothing there raises a window.
+static APP: OnceLock<AppHandle<State>> = OnceLock::new();
+/// Started with `--background` (at login): no window until the user or a plugged drive asks.
+static BACKGROUND: AtomicBool = AtomicBool::new(false);
+/// A window was shown at least once this session.
+static EVER_SHOWN: AtomicBool = AtomicBool::new(false);
+
+/// Stores the app's handle for `apply_drive` and the tray. A windowed launch that is not in the
+/// background counts as shown. Only the first call takes effect.
+pub fn set_app_handle(handle: AppHandle<State>, background: bool) {
+    if APP.set(handle).is_ok() {
+        BACKGROUND.store(background, Ordering::SeqCst);
+        if !background {
+            note_shown();
+        }
+    }
+}
+
+/// The running app's handle; `None` in tests and headless runs.
+pub fn app_handle() -> Option<&'static AppHandle<State>> {
+    APP.get()
+}
+
+/// Records that a window was (or is being) shown this session.
+pub fn note_shown() {
+    EVER_SHOWN.store(true, Ordering::SeqCst);
+}
+
+/// Whether a drive arrival should show and focus the hidden window. A drive not connected
+/// before in this session raises a hidden window. A re-arrival of a serial already seen raises
+/// only an app started in the background that has never shown a window (the user logged in
+/// with the drive attached, then re-plugged it); otherwise it does not steal focus. A visible
+/// window is never raised.
+pub fn should_raise(
+    seen_before: bool,
+    window_visible: bool,
+    background: bool,
+    ever_shown: bool,
+) -> bool {
+    if window_visible {
+        return false;
+    }
+    !seen_before || (background && !ever_shown)
+}
+
+/// Raises the window for an arrival when `should_raise` says so. No-op without an app handle.
+fn maybe_raise(seen_before: bool, letter: char) {
+    let Some(h) = app_handle() else {
+        return;
+    };
+    let raise = should_raise(
+        seen_before,
+        h.is_visible(),
+        BACKGROUND.load(Ordering::SeqCst),
+        EVER_SHOWN.load(Ordering::SeqCst),
+    );
+    if raise {
+        logging::log(format!("dv: drive {letter}: arrived; showing the window"));
+        note_shown();
+        h.open();
+    }
+}
+
+/// Stops the workers when the app quits (`App::on_quit`): the preview pipeline, the hasher, the
+/// drive watcher and the cache thread (which flushes the stars export). Each is joined on a
+/// helper thread, waited for at most `SHUTDOWN_WAIT`, so a worker stuck on a slow drive never
+/// holds the process; the process exit ends whatever is left.
+pub fn shutdown(s: &mut State) {
+    let pipeline = s.pipeline.take();
+    let hasher = s.hasher.take();
+    let watcher = s.watcher.take();
+    let cache_ops = s.cache_ops.take();
+    let started = Instant::now();
+    let (done_tx, done_rx) = mpsc::channel::<()>();
+    let spawned = std::thread::Builder::new()
+        .name("dv-shutdown".into())
+        .spawn(move || {
+            if let Some(w) = watcher {
+                w.stop();
+            }
+            if let Some(p) = pipeline {
+                p.shutdown();
+            }
+            if let Some(h) = hasher {
+                h.shutdown();
+            }
+            if let Some(c) = cache_ops {
+                c.shutdown();
+            }
+            let _ = done_tx.send(());
+        });
+    match spawned {
+        Ok(_) => match done_rx.recv_timeout(SHUTDOWN_WAIT) {
+            Ok(()) => logging::log(format!(
+                "dv: workers stopped in {} ms",
+                started.elapsed().as_millis()
+            )),
+            Err(_) => logging::log(format!(
+                "dv: workers still busy after {} ms; exiting anyway",
+                SHUTDOWN_WAIT.as_millis()
+            )),
+        },
+        Err(e) => logging::log(format!("dv: could not start the shutdown thread: {e}")),
+    }
+}
+
+/// The longest `shutdown` waits for the workers.
+pub const SHUTDOWN_WAIT: Duration = Duration::from_secs(3);
+
 /// The cache directory every cache user shares: `DV_CACHE_DIR` when set (acceptance runs point
 /// it at a temp folder so they never touch the user's stars or previews), else
 /// `Cache::default_dir()`, else a temp folder.
@@ -431,6 +543,7 @@ pub fn apply_drive(s: &mut State, e: DriveEvent) -> bool {
             let serial = d.serial;
             let letter = d.letter;
             let root = d.root();
+            let seen_before = s.drives.iter().any(|v| v.drive.serial == serial);
             if let Some(v) = s.drives.iter_mut().find(|v| v.drive.serial == serial) {
                 if v.status != ScanStatus::Disconnected {
                     return false;
@@ -453,6 +566,8 @@ pub fn apply_drive(s: &mut State, e: DriveEvent) -> bool {
             s.demand_order.retain(|(ser, _)| *ser != serial);
             load_stars(s, serial);
             start_scan(s, serial, root);
+            // After the scan started, so the window opens on a drive already scanning.
+            maybe_raise(seen_before, letter);
             true
         }
         DriveEvent::Removed(serial) => {
@@ -2063,6 +2178,10 @@ pub fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     changed |= poll_colors(s, now, tx);
     changed |= poll_drag_watchdog(s, now, tx);
     changed |= poll_drag_note(s, now, tx);
+    if app_handle().is_some_and(|h| h.is_visible()) {
+        note_shown();
+    }
+    crate::tray::sync_state(s);
     start_waiting_hashing(s) | changed
 }
 
@@ -3201,6 +3320,87 @@ mod tests {
         assert_eq!(s.drives.len(), 1);
         assert_eq!(s.drives[0].status, ScanStatus::Scanning);
         assert_eq!(s.drives[0].drive, d);
+    }
+
+    #[test]
+    fn should_raise_covers_new_and_re_arrivals() {
+        // (seen_before, visible, background, ever_shown) -> raise
+        let cases = [
+            // A visible window is never raised.
+            ((false, true, false, true), false),
+            ((false, true, true, false), false),
+            ((true, true, true, false), false),
+            // A drive new to this session raises a hidden window, however the app started.
+            ((false, false, false, true), true),
+            ((false, false, true, false), true),
+            ((false, false, true, true), true),
+            // A re-arrival raises only a background launch that never showed a window.
+            ((true, false, true, false), true),
+            ((true, false, true, true), false),
+            ((true, false, false, true), false),
+            ((true, false, false, false), false),
+        ];
+        for ((seen, visible, bg, shown), want) in cases {
+            assert_eq!(
+                should_raise(seen, visible, bg, shown),
+                want,
+                "seen {seen} visible {visible} background {bg} shown {shown}"
+            );
+        }
+    }
+
+    #[test]
+    fn arrival_without_an_app_handle_changes_state_and_does_not_panic() {
+        assert!(app_handle().is_none(), "tests never set the app handle");
+        let mut s = State::default();
+        let d = Drive {
+            letter: 'Y',
+            label: "Card".into(),
+            serial: 77,
+            filesystem: "exFAT".into(),
+            total_bytes: 10,
+            free_bytes: 5,
+            removable: true,
+        };
+        assert!(apply_drive(&mut s, DriveEvent::Arrived(d.clone())));
+        assert!(apply_drive(&mut s, DriveEvent::Removed(77)));
+        assert!(apply_drive(&mut s, DriveEvent::Arrived(d)));
+        assert!(app_handle().is_none());
+    }
+
+    #[test]
+    fn shutdown_without_workers_returns_at_once() {
+        let mut s = State::default();
+        let t = Instant::now();
+        shutdown(&mut s);
+        assert!(t.elapsed() < SHUTDOWN_WAIT);
+    }
+
+    #[test]
+    fn shutdown_stops_running_workers_within_the_bound() {
+        let dir = tempfile::tempdir().unwrap();
+        let wake: Waker = std::sync::Arc::new(|| {});
+        let mut s = State::default();
+        let (ptx, _prx) = mpsc::channel::<PreviewMsg>();
+        s.pipeline = Some(Pipeline::start(
+            dir.path().to_path_buf(),
+            4,
+            ptx,
+            wake.clone(),
+        ));
+        let (htx, _hrx) = mpsc::channel::<HashMsg>();
+        s.hasher = Some(Hasher::start(
+            dir.path().to_path_buf(),
+            2,
+            htx,
+            wake.clone(),
+        ));
+        let (dtx, _drx) = mpsc::channel::<DriveEvent>();
+        s.watcher = Some(dv_drives::watch_events(Vec::new(), dtx, wake));
+        let t = Instant::now();
+        shutdown(&mut s);
+        assert!(t.elapsed() < SHUTDOWN_WAIT, "took {:?}", t.elapsed());
+        assert!(s.pipeline.is_none() && s.hasher.is_none() && s.watcher.is_none());
     }
 
     #[test]

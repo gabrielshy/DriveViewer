@@ -13,6 +13,7 @@ pub mod shell;
 pub mod state;
 pub mod storage;
 pub mod theme;
+pub mod tray;
 pub mod view;
 
 pub use collage::Collage;
@@ -43,6 +44,69 @@ pub fn spec() -> AppSpec<State> {
             ("fixture-colors", fixture_colors_scene),
         ],
         ..AppSpec::new("DriveViewer", (1440.0, 900.0), State::default, view)
+    }
+}
+
+/// What closing the window does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CloseAction {
+    /// The window hides; the app, its tray icon and the drive watcher keep running.
+    Hide,
+    /// The app quits.
+    Quit,
+}
+
+/// Keep in tray (the default) hides the window on close; otherwise closing quits.
+pub fn close_action(settings: &settings::Settings) -> CloseAction {
+    if settings.keep_in_tray {
+        CloseAction::Hide
+    } else {
+        CloseAction::Quit
+    }
+}
+
+/// `App::on_close`: the app runs with `keep_running`, so a close hides the window unless the
+/// user turned Keep in tray off.
+pub fn on_close(s: &mut State, tx: &mut Tx) {
+    match close_action(&s.settings) {
+        CloseAction::Hide => logging::log("dv: window closed; still running in the tray"),
+        CloseAction::Quit => tx.quit(),
+    }
+}
+
+/// `App::on_quit`: takes the tray icon down and stops the workers within a bounded time.
+pub fn on_quit(s: &mut State, _tx: &mut Tx) {
+    // Here rather than after `run` returns: with a window, the process can end soon after the
+    // loop does (seen in debug builds), and an icon never deleted lingers in the tray.
+    tray::remove();
+    state::shutdown(s);
+}
+
+/// `App::on_reopen` (a second launch on Windows): Rune's default brings the window back; this
+/// only records that a window has been shown.
+pub fn on_reopen(_s: &mut State, _has_visible: bool, _tx: &mut Tx) -> bool {
+    state::note_shown();
+    false
+}
+
+/// The link a launch passes to quit the running app (`driveviewer.exe driveviewer://quit`):
+/// Rune's single instance hands it to the running process, so scripts can quit it cleanly.
+pub const QUIT_LINK: &str = "driveviewer://quit";
+
+/// Whether `url` is the quit link (case and a trailing slash ignored).
+pub fn is_quit_link(url: &str) -> bool {
+    url.trim()
+        .trim_end_matches('/')
+        .eq_ignore_ascii_case(QUIT_LINK)
+}
+
+/// `App::on_open_url`: the quit link quits; any other link is logged and ignored.
+pub fn on_open_url(_s: &mut State, url: &str, tx: &mut Tx) {
+    if is_quit_link(url) {
+        logging::log("dv: quit link received");
+        tx.quit();
+    } else {
+        logging::log(format!("dv: ignored link {url:?}"));
     }
 }
 
@@ -93,4 +157,29 @@ pub fn fixture_colors_scene(s: &mut State) {
     // Tolerance segment 3: tight enough that the twelve synthetic photos split by hue.
     s.color_query.tolerance = 0.12;
     open_colors(s);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use settings::Settings;
+
+    #[test]
+    fn close_hides_when_keep_in_tray_else_quits() {
+        assert_eq!(close_action(&Settings::default()), CloseAction::Hide);
+        let off = Settings {
+            keep_in_tray: false,
+            ..Settings::default()
+        };
+        assert_eq!(close_action(&off), CloseAction::Quit);
+    }
+
+    #[test]
+    fn only_the_quit_link_quits() {
+        assert!(is_quit_link("driveviewer://quit"));
+        assert!(is_quit_link("DriveViewer://Quit/"));
+        assert!(!is_quit_link("driveviewer://open"));
+        assert!(!is_quit_link("other://quit"));
+        assert!(!is_quit_link("driveviewer://quit/now"));
+    }
 }
