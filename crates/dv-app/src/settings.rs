@@ -43,7 +43,8 @@ impl Settings {
             match k {
                 "autostart" => s.autostart = v.parse().unwrap_or(s.autostart),
                 "keep_in_tray" => s.keep_in_tray = v.parse().unwrap_or(s.keep_in_tray),
-                "cache_cap_gb" => s.cache_cap_gb = v.parse().unwrap_or(s.cache_cap_gb),
+                // A cap of 0 would evict every unplugged drive's previews after each scan.
+                "cache_cap_gb" => s.cache_cap_gb = v.parse().unwrap_or(s.cache_cap_gb).max(1),
                 _ => {}
             }
         }
@@ -56,24 +57,28 @@ pub fn run_value(exe: &Path) -> String {
     format!("\"{}\" --background", exe.display())
 }
 
+/// The per-user Run key.
+pub const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
+
 /// Registers or removes the app's Run value for the current user, pointing at this executable.
+/// The real registry writer: only `main` hands it to the app (`install_autostart_writer`).
 pub fn set_autostart(on: bool) -> io::Result<()> {
     let exe = std::env::current_exe()?;
-    set_autostart_named(RUN_VALUE_NAME, &exe, on)
+    set_autostart_in(RUN_KEY, RUN_VALUE_NAME, &exe, on)
 }
 
-/// Whether the app's Run value exists.
-pub fn autostart_registered() -> bool {
-    autostart_registered_named(RUN_VALUE_NAME)
+/// The app's Run value data, `None` when absent.
+pub fn autostart_value() -> Option<String> {
+    imp::get(RUN_KEY, RUN_VALUE_NAME)
 }
 
-/// `set_autostart` for any value name; tests use a throwaway one.
-pub fn set_autostart_named(name: &str, exe: &Path, on: bool) -> io::Result<()> {
-    imp::set(name, &run_value(exe), on)
+/// `set_autostart` for any key under HKCU and any value name; tests use a throwaway key.
+pub fn set_autostart_in(key: &str, name: &str, exe: &Path, on: bool) -> io::Result<()> {
+    imp::set(key, name, &run_value(exe), on)
 }
 
-pub fn autostart_registered_named(name: &str) -> bool {
-    imp::get(name).is_some()
+pub fn autostart_value_in(key: &str, name: &str) -> Option<String> {
+    imp::get(key, name)
 }
 
 #[cfg(windows)]
@@ -84,8 +89,6 @@ mod imp {
         HKEY, HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_OPTION_NON_VOLATILE, REG_SZ,
         RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegQueryValueExW, RegSetValueExW,
     };
-
-    const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 
     fn wide(s: &str) -> Vec<u16> {
         s.encode_utf16().chain(std::iter::once(0)).collect()
@@ -99,8 +102,8 @@ mod imp {
         }
     }
 
-    fn open(access: u32) -> io::Result<HKEY> {
-        let key = wide(RUN_KEY);
+    fn open(key: &str, access: u32) -> io::Result<HKEY> {
+        let key = wide(key);
         let mut h: HKEY = std::ptr::null_mut();
         // SAFETY: `key` is NUL-terminated and outlives the call; `h` is a valid out pointer.
         let rc = unsafe {
@@ -120,8 +123,8 @@ mod imp {
         Ok(h)
     }
 
-    pub fn set(name: &str, data: &str, on: bool) -> io::Result<()> {
-        let h = open(KEY_SET_VALUE)?;
+    pub fn set(key: &str, name: &str, data: &str, on: bool) -> io::Result<()> {
+        let h = open(key, KEY_SET_VALUE)?;
         let n = wide(name);
         let result = if on {
             let d = wide(data);
@@ -151,9 +154,19 @@ mod imp {
         result
     }
 
+    /// Test cleanup: deletes `key` under HKCU with everything below it.
+    #[cfg(test)]
+    pub fn delete_tree(key: &str) {
+        let k = wide(key);
+        // SAFETY: `k` is NUL-terminated and outlives the call.
+        unsafe {
+            windows_sys::Win32::System::Registry::RegDeleteTreeW(HKEY_CURRENT_USER, k.as_ptr())
+        };
+    }
+
     /// The value's data, `None` when absent.
-    pub fn get(name: &str) -> Option<String> {
-        let h = open(KEY_QUERY_VALUE).ok()?;
+    pub fn get(key: &str, name: &str) -> Option<String> {
+        let h = open(key, KEY_QUERY_VALUE).ok()?;
         let n = wide(name);
         let mut bytes: u32 = 0;
         // SAFETY: a null data pointer asks only for the size.
@@ -197,14 +210,14 @@ mod imp {
 mod imp {
     use std::io;
 
-    pub fn set(_: &str, _: &str, _: bool) -> io::Result<()> {
+    pub fn set(_: &str, _: &str, _: &str, _: bool) -> io::Result<()> {
         Err(io::Error::new(
             io::ErrorKind::Unsupported,
             "Start with Windows is Windows-only",
         ))
     }
 
-    pub fn get(_: &str) -> Option<String> {
+    pub fn get(_: &str, _: &str) -> Option<String> {
         None
     }
 }
@@ -260,30 +273,38 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_zero_cap_from_the_database_becomes_one_gb() {
+        assert_eq!(
+            Settings::from_pairs([("cache_cap_gb", "0")]).cache_cap_gb,
+            1
+        );
+    }
+
     #[cfg(windows)]
     #[test]
-    fn autostart_registers_and_removes_a_throwaway_value() {
-        let name = format!("DriveViewerTest-{}", std::process::id());
-        assert_ne!(name, RUN_VALUE_NAME);
+    fn autostart_registers_and_removes_a_value_in_a_throwaway_key() {
+        // Never the real Run key: a killed test run leaves nothing that starts at login.
+        let root = format!(r"Software\DriveViewerTest-{}", std::process::id());
+        let key = format!(r"{root}\Run");
+        assert_ne!(key, RUN_KEY);
         let exe = PathBuf::from(r"C:\Test Dir\dv.exe");
-        // Remove first and last whatever happens.
         struct Cleanup(String);
         impl Drop for Cleanup {
             fn drop(&mut self) {
-                let _ = set_autostart_named(&self.0, Path::new("x"), false);
+                imp::delete_tree(&self.0);
             }
         }
-        let _guard = Cleanup(name.clone());
-        assert!(!autostart_registered_named(&name));
-        set_autostart_named(&name, &exe, true).unwrap();
-        assert!(autostart_registered_named(&name));
+        let _guard = Cleanup(root.clone());
+        assert_eq!(autostart_value_in(&key, RUN_VALUE_NAME), None);
+        set_autostart_in(&key, RUN_VALUE_NAME, &exe, true).unwrap();
         assert_eq!(
-            imp::get(&name).as_deref(),
+            autostart_value_in(&key, RUN_VALUE_NAME).as_deref(),
             Some(r#""C:\Test Dir\dv.exe" --background"#)
         );
-        set_autostart_named(&name, &exe, false).unwrap();
-        assert!(!autostart_registered_named(&name));
+        set_autostart_in(&key, RUN_VALUE_NAME, &exe, false).unwrap();
+        assert_eq!(autostart_value_in(&key, RUN_VALUE_NAME), None);
         // Removing again is not an error.
-        set_autostart_named(&name, &exe, false).unwrap();
+        set_autostart_in(&key, RUN_VALUE_NAME, &exe, false).unwrap();
     }
 }

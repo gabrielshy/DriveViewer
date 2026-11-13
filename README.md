@@ -56,3 +56,4 @@ DriveViewer never deletes anything. It tells you where the copies are; removing 
 - The first time a very large drive is read, thumbnails for the rest of the photos (not just the six per folder) take several minutes to fill in.
 - A real USB or SD card plug-in has only been tested through a Windows drive-letter mapping (`subst`), not with physical hardware, by the automated checks.
 - No installer and no proper icon file yet; the tray icon is drawn in code.
+- The thumbnail cache cap only removes previews of drives that are unplugged. Previews of drives plugged in right now are never removed, so they alone can take more than the cap; the Settings screen then says so.

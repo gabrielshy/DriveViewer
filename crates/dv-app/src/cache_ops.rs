@@ -3,8 +3,9 @@
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::Once;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::sync::{Arc, Once};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -42,12 +43,13 @@ pub enum CacheCmd {
     },
     /// The thumbnails' size on disk; the reply is a `CacheMsg::Usage`.
     Usage,
-    /// Brings the thumbnails down to 90 percent of `cap_bytes` when they take more
-    /// (`Cache::evict_to` on the cache's own thumbs folder), keeping starred files and the
-    /// `protect` keys (`(serial, path_key)`) for last; replies with a `CacheMsg::Usage`.
+    /// When the thumbnails take more than `cap_bytes`, evicts thumbnails of drives not in
+    /// `connected` (serials), least recently used and starred last, down to 90 percent of the
+    /// cap or until none are left (`Cache::evict_to` on the cache's own thumbs folder); a
+    /// connected drive's thumbnails are never evicted. Replies with a `CacheMsg::Usage`.
     Evict {
         cap_bytes: u64,
-        protect: Vec<(u32, String)>,
+        connected: Vec<u32>,
     },
     /// Deletes every thumbnail and the `files` and `colors` rows (stars, settings and hashes
     /// stay); replies with a `CacheMsg::Usage`.
@@ -58,8 +60,11 @@ pub enum CacheCmd {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CacheMsg {
-    /// Bytes of thumbnail files in the cache.
-    Usage { bytes: u64 },
+    /// Bytes of thumbnail files in the cache, in all and per drive serial.
+    Usage {
+        bytes: u64,
+        by_drive: Vec<(u32, u64)>,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -93,31 +98,76 @@ pub struct Replies {
     pub cache: Sender<CacheMsg>,
 }
 
+/// What the cache thread's channel carries.
+enum Msg {
+    Cmd(CacheCmd),
+    /// Write what is pending now (the debounced `stars.json`), then answer.
+    Flush(Sender<()>),
+}
+
 pub struct CacheOps {
     /// `None` only during `shutdown`/`drop`: dropping the sender ends the thread's loop.
-    tx: Option<Sender<CacheCmd>>,
+    tx: Option<Sender<Msg>>,
     thread: Option<JoinHandle<()>>,
+    /// Set by `flush`: a running or queued `Evict` or `Clear` stops between files, and no
+    /// usage walk runs, so the star writes queued behind them go through at once.
+    stopping: Arc<AtomicBool>,
 }
 
 impl CacheOps {
     /// Starts the `dv-cache-ops` thread. Returns at once: the thread opens the cache itself.
     pub fn start(cache_dir: PathBuf, tx: Replies, wake: Wake) -> CacheOps {
-        let (ctx, crx) = mpsc::channel::<CacheCmd>();
+        Self::start_with(cache_dir, tx, wake, Duration::ZERO)
+    }
+
+    /// `start` with every evicted or cleared file taking at least `per_file` (tests stand in
+    /// for a slow disk with it).
+    fn start_with(cache_dir: PathBuf, tx: Replies, wake: Wake, per_file: Duration) -> CacheOps {
+        let (ctx, crx) = mpsc::channel::<Msg>();
+        let stopping = Arc::new(AtomicBool::new(false));
+        let flag = stopping.clone();
         let thread = std::thread::Builder::new()
             .name("dv-cache-ops".into())
-            .spawn(move || run(cache_dir, crx, tx, wake))
+            .spawn(move || run(cache_dir, crx, tx, wake, flag, per_file))
             .expect("spawn cache ops thread");
         CacheOps {
             tx: Some(ctx),
             thread: Some(thread),
+            stopping,
         }
+    }
+
+    /// Test-only: `start` with a slow eviction and clear.
+    #[cfg(test)]
+    pub(crate) fn start_slow(
+        cache_dir: PathBuf,
+        tx: Replies,
+        wake: Wake,
+        per_file: Duration,
+    ) -> CacheOps {
+        Self::start_with(cache_dir, tx, wake, per_file)
     }
 
     /// Queues `cmd`. Never blocks; a command sent after the thread died is dropped.
     pub fn send(&self, cmd: CacheCmd) {
         if let Some(tx) = self.tx.as_ref() {
-            let _ = tx.send(cmd);
+            let _ = tx.send(Msg::Cmd(cmd));
         }
+    }
+
+    /// For shutdown: interrupts a running `Evict` or `Clear`, lets the commands queued so far
+    /// (star writes, settings saves) run, writes a pending `stars.json` at once, and waits up
+    /// to `within` for that. True when the thread confirmed it in time.
+    pub fn flush(&self, within: Duration) -> bool {
+        self.stopping.store(true, Ordering::SeqCst);
+        let Some(tx) = self.tx.as_ref() else {
+            return false;
+        };
+        let (ack_tx, ack_rx) = mpsc::channel();
+        if tx.send(Msg::Flush(ack_tx)).is_err() {
+            return false;
+        }
+        ack_rx.recv_timeout(within).is_ok()
     }
 
     /// Lets the thread finish queued commands, then joins it.
@@ -142,7 +192,22 @@ static WRITE_FAILED: Once = Once::new();
 static READ_FAILED: Once = Once::new();
 static COLORS_FAILED: Once = Once::new();
 
-fn run(cache_dir: PathBuf, rx: Receiver<CacheCmd>, tx: Replies, wake: Wake) {
+fn run(
+    cache_dir: PathBuf,
+    rx: Receiver<Msg>,
+    tx: Replies,
+    wake: Wake,
+    stopping: Arc<AtomicBool>,
+    per_file: Duration,
+) {
+    // Asked before each evicted or cleared file.
+    let mut stop = || {
+        if !per_file.is_zero() {
+            std::thread::sleep(per_file);
+        }
+        stopping.load(Ordering::SeqCst)
+    };
+    let stopped = || stopping.load(Ordering::SeqCst);
     // The preview pipeline's and the hasher's starter threads open the cache at the same moment
     // (first open creates the schema, switches to WAL and migrates), and a concurrent open can
     // fail with "database is locked" even with the busy timeout. Retry rather than lose stars
@@ -182,7 +247,17 @@ fn run(cache_dir: PathBuf, rx: Receiver<CacheCmd>, tx: Replies, wake: Wake) {
             export_stars(cache.as_ref(), &cache_dir);
             export_due = None;
         }
-        let Some(cmd) = cmd else { continue };
+        let cmd = match cmd {
+            None => continue,
+            Some(Msg::Flush(ack)) => {
+                if export_due.take().is_some() {
+                    export_stars(cache.as_ref(), &cache_dir);
+                }
+                let _ = ack.send(());
+                continue;
+            }
+            Some(Msg::Cmd(cmd)) => cmd,
+        };
         match cmd {
             CacheCmd::LoadSettings => {
                 let settings = cache.as_ref().map_or_else(Settings::default, |c| {
@@ -265,39 +340,58 @@ fn run(cache_dir: PathBuf, rx: Receiver<CacheCmd>, tx: Replies, wake: Wake) {
                 (*wake)();
             }
             CacheCmd::Usage => {
-                if !send_usage(cache.as_ref(), &tx, &wake) {
+                if !stopped() && !send_usage(cache.as_ref(), &tx, &wake) {
                     return;
                 }
             }
-            CacheCmd::Evict { cap_bytes, protect } => {
+            CacheCmd::Evict {
+                cap_bytes,
+                connected,
+            } => {
+                if stopped() {
+                    continue;
+                }
                 if let Some(c) = cache.as_mut() {
-                    let protect: HashSet<(u32, String)> = protect.into_iter().collect();
+                    let connected: HashSet<u32> = connected.into_iter().collect();
                     let thumbs = c.thumbs_dir();
-                    match c.evict_to(&thumbs, cap_bytes, &protect) {
-                        Ok(r) if r.removed > 0 => logging::log(format!(
-                            "dv: cache over its cap: removed {} previews, {} -> {} bytes",
-                            r.removed, r.before, r.after
+                    match c.evict_to(&thumbs, cap_bytes, &connected, &mut stop) {
+                        Ok(r) if r.removed > 0 || r.stopped => logging::log(format!(
+                            "dv: cache over its cap: removed {} previews, {} -> {} bytes{}",
+                            r.removed,
+                            r.before,
+                            r.after,
+                            if r.stopped { " (stopped for exit)" } else { "" }
+                        )),
+                        Ok(r) if r.after > cap_bytes => logging::log(format!(
+                            "dv: cache over its cap ({} bytes) with nothing evictable: the \
+                             rest belongs to connected drives",
+                            r.after
                         )),
                         Ok(_) => {}
                         Err(e) => logging::log(format!("dv: cache eviction failed: {e}")),
                     }
                 }
-                if !send_usage(cache.as_ref(), &tx, &wake) {
+                if !stopped() && !send_usage(cache.as_ref(), &tx, &wake) {
                     return;
                 }
             }
             CacheCmd::Clear => {
+                if stopped() {
+                    continue;
+                }
                 if let Some(c) = cache.as_mut() {
                     let thumbs = c.thumbs_dir();
-                    match c.clear_thumbs(&thumbs) {
+                    match c.clear_thumbs(&thumbs, &mut stop) {
                         Ok(r) => logging::log(format!(
-                            "dv: preview cache cleared: {} files, {} bytes",
-                            r.removed, r.before
+                            "dv: preview cache cleared: {} files, {} bytes{}",
+                            r.removed,
+                            r.before,
+                            if r.stopped { " (stopped for exit)" } else { "" }
                         )),
                         Err(e) => logging::log(format!("dv: could not clear the cache: {e}")),
                     }
                 }
-                if !send_usage(cache.as_ref(), &tx, &wake) {
+                if !stopped() && !send_usage(cache.as_ref(), &tx, &wake) {
                     return;
                 }
             }
@@ -319,7 +413,8 @@ static TOUCH_FAILED: Once = Once::new();
 /// Sends the thumbnails' size; false when the state is gone.
 fn send_usage(cache: Option<&Cache>, tx: &Replies, wake: &Wake) -> bool {
     let bytes = cache.map_or(0, Cache::thumbs_bytes);
-    if tx.cache.send(CacheMsg::Usage { bytes }).is_err() {
+    let by_drive = cache.map_or_else(Vec::new, Cache::thumbs_bytes_by_drive);
+    if tx.cache.send(CacheMsg::Usage { bytes, by_drive }).is_err() {
         return false;
     }
     (**wake)();
@@ -440,22 +535,100 @@ mod tests {
             Replies { cache, ..r },
             Arc::new(|| {}),
         );
-        let usage = || urx.recv_timeout(Duration::from_secs(10)).unwrap();
+        let usage = || match urx.recv_timeout(Duration::from_secs(10)).unwrap() {
+            CacheMsg::Usage { bytes, by_drive } => (bytes, by_drive),
+        };
         ops.send(CacheCmd::Usage);
-        assert_eq!(usage(), CacheMsg::Usage { bytes: 400 });
-        // f0 is the oldest, but it was just shown; f3 is starred; f2 is a pick.
+        assert_eq!(usage(), (400, vec![(7, 400)]));
+        // Drive 7 connected: over the cap, but nothing of it goes.
+        ops.send(CacheCmd::Evict {
+            cap_bytes: 250,
+            connected: vec![7],
+        });
+        assert_eq!(usage().0, 400);
+        // Unplugged: f0 is the oldest, but it was just shown; f3 is starred.
         ops.send(CacheCmd::Touch(vec![(7, rels[0].clone())]));
         ops.send(CacheCmd::Evict {
             cap_bytes: 250,
-            protect: vec![(7, dv_cache::path_key(&rels[2]))],
+            connected: vec![],
         });
-        assert_eq!(usage(), CacheMsg::Usage { bytes: 200 });
+        assert_eq!(usage(), (200, vec![(7, 200)]));
+        ops.shutdown();
+        let c = Cache::open(dir.path()).unwrap();
+        assert!(c.thumb_path(7, &rels[0]).is_file() && c.thumb_path(7, &rels[3]).is_file());
+        drop(c);
+        let (r, _s, _c, _t) = replies();
+        let (cache, urx) = mpsc::channel();
+        let ops = CacheOps::start(
+            dir.path().to_path_buf(),
+            Replies { cache, ..r },
+            Arc::new(|| {}),
+        );
         ops.send(CacheCmd::Clear);
-        assert_eq!(usage(), CacheMsg::Usage { bytes: 0 });
+        let CacheMsg::Usage { bytes, .. } = urx.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert_eq!(bytes, 0);
         ops.shutdown();
         let c = Cache::open(dir.path()).unwrap();
         assert_eq!(c.count(7).unwrap(), (0, 0));
         assert_eq!(c.stars_for(7).unwrap(), vec![rels[3].clone()]);
+    }
+
+    /// Thumbs of an unplugged drive (serial 5), 100 bytes each.
+    fn seed_thumbs(dir: &Path, n: usize) {
+        let mut c = Cache::open(dir).unwrap();
+        let t = std::time::UNIX_EPOCH + Duration::from_secs(5);
+        for i in 0..n {
+            let rel = PathBuf::from(format!("g{i}.jpg"));
+            let key = dv_cache::FileKey {
+                serial: 5,
+                rel_path: &rel,
+                size: 1,
+                modified: t,
+            };
+            let thumb = dv_preview::Thumb {
+                width: 1,
+                height: 1,
+                jpeg: vec![0u8; 100],
+            };
+            c.store(&key, &thumb).unwrap();
+        }
+    }
+
+    #[test]
+    fn flush_interrupts_a_slow_eviction_and_saves_the_star_queued_behind_it() {
+        let dir = tempfile::tempdir().unwrap();
+        seed_thumbs(dir.path(), 200);
+        let (r, _s, _c, _t) = replies();
+        // 200 files at 50 ms each: 10 s of eviction unless it is interrupted.
+        let ops = CacheOps::start_slow(
+            dir.path().to_path_buf(),
+            r,
+            Arc::new(|| {}),
+            Duration::from_millis(50),
+        );
+        ops.send(CacheCmd::Evict {
+            cap_bytes: 0,
+            connected: vec![],
+        });
+        std::thread::sleep(Duration::from_millis(300));
+        ops.send(CacheCmd::SetStar {
+            serial: 5,
+            rel_path: PathBuf::from("g1.jpg"),
+            on: true,
+        });
+        let t = Instant::now();
+        assert!(ops.flush(Duration::from_millis(1500)));
+        assert!(
+            t.elapsed() < Duration::from_millis(1500),
+            "{:?}",
+            t.elapsed()
+        );
+        let json = std::fs::read_to_string(dir.path().join("stars.json")).unwrap();
+        assert!(json.contains("g1.jpg"), "{json}");
+        ops.shutdown();
+        let c = Cache::open(dir.path()).unwrap();
+        assert_eq!(c.stars_for(5).unwrap(), vec![PathBuf::from("g1.jpg")]);
+        assert!(c.thumbs_bytes() > 0, "the eviction stopped early");
     }
 
     fn wait_for(what: &str, mut ready: impl FnMut() -> bool) {

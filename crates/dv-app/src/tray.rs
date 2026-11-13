@@ -123,6 +123,10 @@ pub fn start(handle: AppHandle<State>) -> Result<Tray, TrayError> {
             handle.open();
         }
         TrayAction::ToggleAutostart => handle.update(|s, _tx| {
+            // Before the stored settings arrive, the switch would flip the default.
+            if !s.settings_loaded() {
+                return;
+            }
             let on = !s.settings.autostart;
             state::set_setting(s, SettingChange::Autostart(on));
             sync_state(s);

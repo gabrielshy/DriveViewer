@@ -89,8 +89,8 @@ The app copies the file out of the drive on drop; the original is untouched. Che
 ## Settings
 
 31. [ ] **Cache cap.** In Settings, Thumbnail cache, pick a smaller cap (for example 1 GB if offered, otherwise 4 GB, whichever the buttons give).
-    Pass: the usage line updates and goes down to under the cap within a short while. Starred photos and each project's six pictures are still shown without waiting.
-32. [ ] **Clear cache keeps stars.** Press "Clear cache" twice (the second press confirms).
+    Pass: with drives unplugged that you viewed before, the usage line goes down towards the cap within a short while (only unplugged drives' previews are removed). If the drives plugged in right now use more than the cap on their own, the card says "Connected drives use X. The cap applies to drives that are unplugged." and their previews are kept. Starred photos and each project's six pictures are still shown without waiting.
+32. [ ] **Clear cache keeps stars.** Press "Clear cache", wait a moment, and press it again (the second press confirms; a quick double-click does not).
     Pass: usage drops to almost nothing, thumbnails refill when you open a project, and your stars are still there.
 33. [ ] **Open log folder.** Press "Open log folder".
     Pass: Explorer opens `%LOCALAPPDATA%\DriveViewer` and `log.txt` is there. Open it and look for the word "panicked"; there should be none.

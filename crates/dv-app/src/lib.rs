@@ -81,6 +81,9 @@ pub fn on_quit(s: &mut State, _tx: &mut Tx) {
     // loop does (seen in debug builds), and an icon never deleted lingers in the tray.
     tray::remove();
     state::shutdown(s);
+    logging::log("dv: shutdown finished");
+    // The last lines reach the file even when the process ends right after `run` returns.
+    logging::flush(std::time::Duration::from_millis(200));
 }
 
 /// `App::on_reopen` (a second launch on Windows): Rune's default brings the window back; this
@@ -107,7 +110,15 @@ pub fn on_open_url(_s: &mut State, url: &str, tx: &mut Tx) {
         logging::log("dv: quit link received");
         tx.quit();
     } else {
-        logging::log(format!("dv: ignored link {url:?}"));
+        logging::log(format!("dv: ignored link {:?}", log_excerpt(url)));
+    }
+}
+
+/// At most the first 200 characters of an outside string, for the log.
+fn log_excerpt(s: &str) -> String {
+    match s.char_indices().nth(200) {
+        Some((i, _)) => format!("{}...", &s[..i]),
+        None => s.to_string(),
     }
 }
 
@@ -184,6 +195,13 @@ mod tests {
             ..Settings::default()
         };
         assert_eq!(close_action(&off), CloseAction::Quit);
+    }
+
+    #[test]
+    fn a_long_link_is_cut_for_the_log() {
+        assert_eq!(log_excerpt("short"), "short");
+        let long = "x".repeat(5000);
+        assert_eq!(log_excerpt(&long).len(), 203);
     }
 
     #[test]

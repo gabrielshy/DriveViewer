@@ -8,7 +8,9 @@ use rune::{El, col, el, row, text};
 
 use crate::format;
 use crate::shell;
-use crate::state::{CAP_CHOICES, SettingChange, State, cap_bytes, press_clear, set_setting};
+use crate::state::{
+    CAP_CHOICES, SettingChange, State, cap_bytes, connected_cache_bytes, press_clear, set_setting,
+};
 use crate::theme::{self, RADIUS_CARD, RADIUS_CONTROL, palette};
 
 /// Width of the column of setting cards.
@@ -183,7 +185,22 @@ fn cache_card(s: &State) -> El {
             .color(if armed { p.accent } else { p.text }),
         );
 
-    card("set-cache")
+    // Eviction never touches a connected drive's previews, so the cap cannot be met while
+    // they alone exceed it.
+    let connected = connected_cache_bytes(s);
+    let over = (connected > cap_bytes(cap)).then(|| {
+        text(format!(
+            "Connected drives use {}. The cap applies to drives that are unplugged.",
+            format::bytes(connected)
+        ))
+        .key("cache-connected")
+        .font(theme::UI)
+        .color(p.text2)
+        .wrap()
+        .w_full()
+    });
+
+    let mut body = card("set-cache")
         .child(
             row()
                 .w_full()
@@ -215,10 +232,13 @@ fn cache_card(s: &State) -> El {
                 .child(caps)
                 .child(el().grow(1.0))
                 .child(clear),
-        )
-        .child(helper(
-            "Stars and settings are kept. Nothing on your drives is touched.",
-        ))
+        );
+    if let Some(over) = over {
+        body = body.child(over);
+    }
+    body.child(helper(
+        "Stars and settings are kept. Nothing on your drives is touched.",
+    ))
 }
 
 fn about_card(s: &State) -> El {
@@ -296,7 +316,7 @@ mod tests {
     use super::*;
     use crate::cache_ops::CacheCmd;
     use crate::project::View;
-    use crate::state::{CLEAR_CONFIRM, fixture, open_settings};
+    use crate::state::{CLEAR_CONFIRM, CLEAR_MIN_GAP, fixture, open_settings};
     use rune::{Env, Key, KeyEvent, Runtime};
 
     fn runtime() -> Runtime<State> {
@@ -424,6 +444,11 @@ mod tests {
         assert_eq!(clears(&rt.state), 0, "one press clears nothing");
         assert!(rt.state.clear_armed());
         assert!(has_text(&rt, "Press again to clear"));
+        // A double-click's second press is not a confirmation.
+        click(&mut rt, "cache-clear");
+        assert_eq!(clears(&rt.state), 0, "too soon after the first");
+        assert!(rt.state.clear_armed());
+        std::thread::sleep(CLEAR_MIN_GAP + std::time::Duration::from_millis(50));
         click(&mut rt, "cache-clear");
         assert_eq!(clears(&rt.state), 1, "the second press clears");
         assert!(!rt.state.clear_armed());
@@ -446,6 +471,31 @@ mod tests {
             t0 + CLEAR_CONFIRM + std::time::Duration::from_millis(500),
         );
         assert_eq!(clears(&s), 1);
+    }
+
+    const NOTE: &str = "Connected drives use 5.0 GB. The cap applies to drives that are unplugged.";
+
+    #[test]
+    fn the_cache_card_says_when_connected_drives_alone_exceed_the_cap() {
+        let mut rt = runtime();
+        let fx = rt.state.drives[0].drive.serial;
+        rt.state.cache_bytes = Some(5_500_000_000);
+        rt.state.cache_by_drive = vec![(fx, 5_000_000_000), (0xBEEF, 500_000_000)];
+        click(&mut rt, "nav-settings");
+        assert!(rt.find("cache-connected").is_some());
+        assert!(
+            has_text(&rt, NOTE),
+            "{:?}",
+            rt.elements()
+                .iter()
+                .filter_map(|e| e.text.clone())
+                .collect::<Vec<_>>()
+        );
+        click(&mut rt, "cap-8");
+        assert!(
+            rt.find("cache-connected").is_none(),
+            "under the cap: no note"
+        );
     }
 
     #[test]

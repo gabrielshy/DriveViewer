@@ -28,6 +28,9 @@ fn main() {
         return;
     }
     dv_app::logging::init(&dv_app::state::cache_dir());
+    // Only a normal launch may write the Start with Windows registry value; tests and
+    // headless runs never install the writer.
+    dv_app::state::install_autostart_writer(dv_app::settings::set_autostart);
     app = app
         .keep_running()
         .on_close(dv_app::on_close)

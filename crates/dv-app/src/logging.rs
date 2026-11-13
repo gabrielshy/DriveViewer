@@ -12,7 +12,11 @@ use std::thread::JoinHandle;
 /// The size at which `log.txt` moves to `log.1.txt`.
 pub const ROTATE_BYTES: u64 = 2 * 1024 * 1024;
 
-static SENDER: OnceLock<Mutex<Sender<String>>> = OnceLock::new();
+/// The writer thread's queue; `None` after `flush`.
+static SENDER: OnceLock<Mutex<Option<Sender<String>>>> = OnceLock::new();
+static WRITER: Mutex<Option<JoinHandle<()>>> = Mutex::new(None);
+/// The log directory, once `init` started the writer.
+static LOG_DIR: OnceLock<PathBuf> = OnceLock::new();
 
 /// Starts the `dv-log` thread writing into `dir` and installs the panic hook (once per
 /// process; a second call is ignored). Failure to start leaves `log` on stderr.
@@ -20,13 +24,21 @@ pub fn init(dir: &Path) {
     if SENDER.get().is_some() {
         return;
     }
-    let Ok((tx, _handle)) = spawn_writer(dir.to_path_buf(), ROTATE_BYTES) else {
+    let Ok((tx, handle)) = spawn_writer(dir.to_path_buf(), ROTATE_BYTES) else {
         eprintln!("dv: could not start the log thread; logging to stderr");
         return;
     };
-    if SENDER.set(Mutex::new(tx)).is_err() {
+    if SENDER.set(Mutex::new(Some(tx))).is_err() {
         return;
     }
+    *WRITER.lock().unwrap_or_else(|e| e.into_inner()) = Some(handle);
+    let _ = LOG_DIR.set(dir.to_path_buf());
+    install_panic_hook(dir.to_path_buf());
+}
+
+/// Chains a panic hook that appends the panic to `dir/log.txt` synchronously (open, write,
+/// flush) before the previous hook runs: a panic that ends the process is still on disk.
+fn install_panic_hook(dir: PathBuf) {
     let previous = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         let payload = info.payload();
@@ -39,24 +51,50 @@ pub fn init(dir: &Path) {
             format!("{}:{}", l.file(), l.line())
         });
         let thread = std::thread::current();
-        log(format!(
+        let line = format!(
             "panic in thread {}: {msg} at {place}",
             thread.name().unwrap_or("unnamed")
-        ));
+        );
+        let _ = append_line(&dir, &line, ROTATE_BYTES);
         previous(info);
     }));
 }
 
-/// Writes one line to the log file, or to stderr when `init` never ran.
+/// Writes one line to the log file, or to stderr when `init` never ran. After `flush` the
+/// line is appended synchronously.
 pub fn log(line: impl Into<String>) {
     let line = line.into();
     if let Some(tx) = SENDER.get()
         && let Ok(tx) = tx.lock()
+        && let Some(tx) = tx.as_ref()
         && tx.send(line.clone()).is_ok()
     {
         return;
     }
+    if let Some(dir) = LOG_DIR.get()
+        && append_line(dir, &line, ROTATE_BYTES).is_ok()
+    {
+        return;
+    }
     eprintln!("{line}");
+}
+
+/// At exit: closes the writer's queue and waits up to `within` for the queued lines to be
+/// written. Later `log` calls write synchronously.
+pub fn flush(within: std::time::Duration) {
+    if let Some(tx) = SENDER.get() {
+        tx.lock().unwrap_or_else(|e| e.into_inner()).take();
+    }
+    let Some(handle) = WRITER.lock().unwrap_or_else(|e| e.into_inner()).take() else {
+        return;
+    };
+    let deadline = std::time::Instant::now() + within;
+    while !handle.is_finished() && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    if handle.is_finished() {
+        let _ = handle.join();
+    }
 }
 
 /// The writer thread over a channel; dropping the sender ends it after the queued lines.
@@ -83,14 +121,15 @@ fn append_line(dir: &Path, line: &str, max_bytes: u64) -> std::io::Result<()> {
         let _ = fs::remove_file(&old);
         fs::rename(&current, &old)?;
     }
-    let secs = std::time::SystemTime::now()
+    let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs());
+        .unwrap_or_default();
     let mut f = OpenOptions::new()
         .create(true)
         .append(true)
         .open(&current)?;
-    writeln!(f, "[{secs}] {line}")
+    writeln!(f, "[{}.{:03}] {line}", now.as_secs(), now.subsec_millis())?;
+    f.flush()
 }
 
 #[cfg(test)]
@@ -128,6 +167,27 @@ mod tests {
         let lines: Vec<&str> = text.lines().collect();
         assert_eq!(lines.len(), 2);
         assert!(lines[0].ends_with("] one") && lines[1].ends_with("] two"));
+    }
+
+    #[test]
+    fn a_panic_is_written_to_the_log_file_before_the_hook_returns() {
+        let dir = tempfile::tempdir().unwrap();
+        install_panic_hook(dir.path().to_path_buf());
+        let marker = format!("dv-test-panic-{}", std::process::id());
+        let m = marker.clone();
+        let joined = std::thread::Builder::new()
+            .name("dv-panicker".into())
+            .spawn(move || std::panic::catch_unwind(|| panic!("{m}")).is_err())
+            .unwrap()
+            .join()
+            .unwrap();
+        assert!(joined, "the panic was caught");
+        // No writer thread to wait for: the hook wrote it synchronously.
+        let text = fs::read_to_string(dir.path().join("log.txt")).unwrap();
+        assert!(
+            text.contains(&marker) && text.contains("dv-panicker"),
+            "{text}"
+        );
     }
 
     #[test]

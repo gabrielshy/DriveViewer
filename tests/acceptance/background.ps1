@@ -106,9 +106,9 @@ $exe = Join-Path $root 'target\debug\driveviewer.exe'
 # 0. No running app (it would take the single-instance pipe), then build.
 $running = Get-Process driveviewer -ErrorAction SilentlyContinue
 if ($running) {
-    Write-Host "stopping running driveviewer: $($running.Id -join ', ')"
-    $running | Stop-Process -Force
-    Start-Sleep -Milliseconds 500
+    # Never kill it: it may be the user's own tray app in the middle of a write.
+    Write-Host "FAIL: DriveViewer is running (pid $($running.Id -join ', ')); quit it from the tray first" -ForegroundColor Red
+    exit 1
 }
 Write-Host 'Building dv-app...'
 cargo build -q -p dv-app
@@ -215,6 +215,8 @@ finally {
         Write-Host ''
         Write-Host 'log.txt:'
         Get-Content $logFile | Select-Object -Last 25 | ForEach-Object { Write-Host "  $_" }
+        $panics = @(Select-String -LiteralPath $logFile -Pattern 'panic' -SimpleMatch)
+        if ($panics.Count -gt 0) { $failures.Add("log.txt records a panic: $($panics[0].Line)") }
     }
     if ($null -eq $prevCacheDir) { Remove-Item Env:\DV_CACHE_DIR -ErrorAction SilentlyContinue } else { $env:DV_CACHE_DIR = $prevCacheDir }
     Remove-Item -Recurse -Force -LiteralPath $cacheDir -ErrorAction SilentlyContinue
