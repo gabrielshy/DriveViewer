@@ -3,8 +3,8 @@ use rune::{El, col, el, row, text};
 use crate::format;
 use crate::project::View;
 use crate::state::{
-    DriveView, ScanStatus, State, go_library, open_colors, open_starred, open_storage,
-    storage_serial,
+    DriveView, ScanStatus, State, go_library, open_colors, open_settings, open_starred,
+    open_storage, storage_serial,
 };
 use crate::theme::{self, RADIUS_CARD, RADIUS_CONTROL, palette};
 
@@ -35,7 +35,9 @@ pub fn rail(s: &State) -> El {
         View::Starred => (false, true, false, false),
         View::Colors => (false, false, true, false),
         View::Storage { .. } => (false, false, false, true),
+        View::Settings => (false, false, false, false),
     };
+    let on_settings = s.view == View::Settings;
     let nav = col()
         .gap(2.0)
         .child(
@@ -73,6 +75,10 @@ pub fn rail(s: &State) -> El {
         format!("{} files.", format::count(files))
     };
     rail.child(el().grow(1.0))
+        .child(
+            nav_item("nav-settings", "Settings", on_settings, None)
+                .on_press(|s: &mut State| open_settings(s)),
+        )
         .child(text(status).font(theme::MONO).color(p.muted).wrap())
 }
 

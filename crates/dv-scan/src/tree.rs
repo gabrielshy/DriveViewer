@@ -174,8 +174,15 @@ impl Walker<'_> {
         let mark = empty.len();
         let mut any = false;
         for entry in entries.flatten() {
-            let Ok(ft) = entry.file_type() else { continue };
+            // Anything but a directory with no files beneath it makes `dir` non-empty, even an
+            // entry that is skipped (a symlink or junction) or cannot be read: "Empty folders"
+            // must never list a folder that holds something.
+            let Ok(ft) = entry.file_type() else {
+                any = true;
+                continue;
+            };
             if ft.is_symlink() {
+                any = true;
                 continue;
             }
             let path = entry.path();
@@ -197,6 +204,8 @@ impl Walker<'_> {
                     kind,
                 });
                 self.tick(len);
+            } else {
+                any = true;
             }
         }
         if !any {
@@ -277,8 +286,13 @@ pub fn scan(root: &Path, on_progress: &mut dyn FnMut(Progress)) -> io::Result<Tr
         if let Ok(children) = fs::read_dir(&bucket.path) {
             bucket_read = true;
             for child in children.flatten() {
-                let Ok(cft) = child.file_type() else { continue };
+                // As in `walk`: a skipped or unreadable entry still makes the bucket non-empty.
+                let Ok(cft) = child.file_type() else {
+                    bucket_any = true;
+                    continue;
+                };
                 if cft.is_symlink() {
+                    bucket_any = true;
                     continue;
                 }
                 let cpath = child.path();
@@ -303,6 +317,8 @@ pub fn scan(root: &Path, on_progress: &mut dyn FnMut(Progress)) -> io::Result<Tr
                     bucket.loose.add(kind_of(&cpath), meta.len());
                     bucket.loose_files.push(file_entry(root, &cpath, &meta));
                     walker.tick(meta.len());
+                } else {
+                    bucket_any = true;
                 }
             }
         }
@@ -522,6 +538,33 @@ mod tests {
                 "Ghost Bucket",
                 r"Gym\Nothing",
             ]
+        );
+    }
+
+    #[test]
+    fn a_folder_holding_only_a_junction_is_not_empty() {
+        let dir = fixture();
+        let r = dir.path();
+        // Backslashes throughout: `mklink` rejects forward slashes.
+        let target = r.join("Gym\\2026.10.21 220kg Deadlift");
+        for link in ["Gym\\Linked\\Only", "Linked Bucket\\Only"] {
+            fs::create_dir_all(r.join(link).parent().unwrap()).unwrap();
+            // A junction needs no privilege, unlike a symlink; the scan skips both.
+            let ok = std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(r.join(link))
+                .arg(&target)
+                .output()
+                .unwrap()
+                .status
+                .success();
+            assert!(ok, "mklink /J {link}");
+        }
+        let tree = scan(r, &mut |_| {}).unwrap();
+        assert!(
+            tree.empty_dirs.is_empty(),
+            "a junction is content: {:?}",
+            tree.empty_dirs
         );
     }
 

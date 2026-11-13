@@ -192,6 +192,7 @@ fn hashed(h_dance: u8, h_dump: u8, h_renamed: u8) -> Runtime<State> {
             &mut s,
             HashMsg {
                 serial: SERIAL,
+                scan_gen: 0,
                 rel_path: PathBuf::from(rel),
                 result: Ok([h; 32]),
             },

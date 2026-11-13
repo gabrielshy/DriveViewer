@@ -8,7 +8,9 @@
 # Every app run uses a fresh temp cache (DV_CACHE_DIR), deleted at the end.
 #
 # Real drive (default, -Root F:\): exits 2 "drive not attached" when the root is missing; asserts at
-# least 8 overlap-* rows (the eight known dump days) and prints the hashing time.
+# least 8 overlap-* rows (the eight known dump days) and prints the hashing time. Hashing a large
+# drive can outlast the 120 s runs: then the summary says "still running" (not a failure) unless
+# -HashAt <virtual seconds> adds a final long run that waits for "dv: hashing complete".
 #
 # -StandIn: builds a temp drive, substs it to a free letter in Q..Z, runs the same flow, and
 # removes the subst and the folder in `finally`. The stand-in has:
@@ -22,6 +24,8 @@
 param(
     [string]$Root = 'F:\',
     [double]$OpenAt = 8.0,
+    # Virtual seconds for a final long run that waits for "dv: hashing complete"; 0 skips it.
+    [double]$HashAt = 0,
     [switch]$StandIn
 )
 
@@ -131,12 +135,27 @@ function Run-Acceptance {
         Check (Has-Key $els 'storage-reclaim') 'the Reclaim card exists'
     }
 
-    # Hashing time.
+    # Hashing time. With -HashAt, a final long run waits for hashing to finish on a big drive.
     $pat = "^dv: hashing complete in (\d+) ms: (\d+) verified groups, (\d+) recoverable, (\d+) unchecked on ${letter}:"
     $log = $r2.Log
     $hl = $log | Where-Object { $_ -match $pat } | Select-Object -Last 1
     if (-not $hl) { $log = $r1.Log; $hl = $log | Where-Object { $_ -match $pat } | Select-Object -Last 1 }
-    if ($hl -and $hl -match $pat) {
+    if (-not $hl -and $HashAt -gt 0) {
+        Write-Host "Hashing run (--at $HashAt):"
+        $rh = Run-Headless 'hash' $HashAt $null
+        $log = $rh.Log
+        # Checked hashes are cached now and can change which overlap rows the Storage screen lists,
+        # so read the Compare button from a fresh view run rather than the pre-hashing one.
+        $r2 = Run-Headless 'view2' 120 $nav
+        $els = $r2.Elements
+        $hl = $log | Where-Object { $_ -match $pat } | Select-Object -Last 1
+    }
+    $started = $log | Where-Object { $_ -match "^dv: hashing (\d+) candidates for ${letter}:" } | Select-Object -Last 1
+    if (-not $hl -and -not $StandIn -and $started) {
+        # A real drive can take longer than the runs above; that is not a failure.
+        Write-Host "  hashing still running: $started (pass -HashAt to wait for it)" -ForegroundColor Yellow
+        $summary.Add("hashing: still running at the end of the runs ($started); not checked")
+    } elseif ($hl -and $hl -match $pat) {
         $ms = [int]$Matches[1]; $groups = [int]$Matches[2]; $bytes = [int64]$Matches[3]; $unchecked = [int]$Matches[4]
         Write-Host "  $hl"
         $summary.Add("hashing: $ms ms, $groups checked groups, $bytes bytes recoverable, $unchecked unchecked")

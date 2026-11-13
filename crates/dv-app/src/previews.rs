@@ -15,9 +15,14 @@ use dv_preview::video::MAX_FFMPEG;
 use dv_preview::{ColorSlot, Kind, PreviewError, SLOTS, TILE_LONG_EDGE, dominant_colors, for_file};
 use dv_scan::{FileEntry, FileKind, Wake};
 
+use crate::logging;
+
 #[derive(Clone, Debug)]
 pub struct PreviewJob {
     pub serial: u32,
+    /// The drive's scan generation the job was made for; echoed on every `PreviewMsg` for it,
+    /// so a result that arrives after a re-plug and rescan is dropped.
+    pub scan_gen: u32,
     pub root: PathBuf,
     pub entry: FileEntry,
 }
@@ -40,6 +45,8 @@ pub struct Tile {
 #[derive(Debug)]
 pub struct PreviewMsg {
     pub serial: u32,
+    /// The `scan_gen` of the job this result is for.
+    pub scan_gen: u32,
     pub rel_path: PathBuf,
     pub tier: Tier,
     /// `Ok(Some(tile))` for demand and picks; `Ok(None)` for a Rest-tier file that is now cached (the UI
@@ -103,6 +110,12 @@ struct Queues {
     picks_started: Option<Instant>,
     /// Picks jobs submitted and not yet finished, per drive serial.
     picks_open: HashMap<u32, usize>,
+    /// Rest jobs queued and not yet taken by a worker, per drive serial.
+    rest_open: HashMap<u32, usize>,
+    /// Rest jobs finished this session and when the first one was taken, for the `DV_TIMING`
+    /// throughput line every `REST_LOG_EVERY` jobs.
+    rest_done: usize,
+    rest_started: Option<Instant>,
     paused: bool,
     stop: bool,
 }
@@ -161,6 +174,9 @@ impl Pipeline {
                 picks_done: 0,
                 picks_started: None,
                 picks_open: HashMap::new(),
+                rest_open: HashMap::new(),
+                rest_done: 0,
+                rest_started: None,
                 paused: false,
                 stop: false,
             }),
@@ -233,6 +249,11 @@ impl Pipeline {
                     .get(&r.serial)
                     .is_some_and(|set| set.contains(&r.entry.rel_path))
             });
+            for (serial, set) in &promoted {
+                if let Some(open) = q.rest_open.get_mut(serial) {
+                    *open = open.saturating_sub(set.len());
+                }
+            }
         }
         match tier {
             Tier::Demand => {
@@ -250,7 +271,12 @@ impl Pipeline {
                 }
                 q.picks.extend(fresh);
             }
-            Tier::Rest => q.rest.extend(fresh),
+            Tier::Rest => {
+                for j in &fresh {
+                    *q.rest_open.entry(j.serial).or_default() += 1;
+                }
+                q.rest.extend(fresh);
+            }
         }
         drop(q);
         self.shared.ready.notify_all();
@@ -270,6 +296,12 @@ impl Pipeline {
         (demand, q.picks_open.get(&serial).copied().unwrap_or(0))
     }
 
+    /// Rest jobs for one drive still queued (not yet taken by a worker).
+    pub fn rest_pending_for(&self, serial: u32) -> usize {
+        let q = self.shared.queues.lock().unwrap();
+        q.rest_open.get(&serial).copied().unwrap_or(0)
+    }
+
     /// Drops every queued job for `serial`. Running jobs finish; their results arrive and the
     /// state layer decides what to do with them.
     pub fn cancel(&self, serial: u32) {
@@ -283,6 +315,7 @@ impl Pipeline {
             *open = open.saturating_sub(removed_picks);
         }
         q.rest.retain(|j| j.serial != serial);
+        q.rest_open.remove(&serial);
         q.queued.retain(|(s, _), _| *s != serial);
         if q.picks_submitted == q.picks_done {
             q.picks_submitted = 0;
@@ -369,7 +402,34 @@ fn take_job(q: &mut Queues, takes_video: bool) -> Option<(Tier, PreviewJob)> {
     let found = take_from_queues(q, takes_video)?;
     q.queued
         .remove(&(found.1.serial, found.1.entry.rel_path.clone()));
+    if found.0 == Tier::Rest {
+        q.rest_started.get_or_insert_with(Instant::now);
+        if let Some(open) = q.rest_open.get_mut(&found.1.serial) {
+            *open = open.saturating_sub(1);
+        }
+    }
     Some(found)
+}
+
+/// Rest jobs between two `DV_TIMING` throughput lines.
+const REST_LOG_EVERY: usize = 2_000;
+
+/// Counts one finished Rest job; under `DV_TIMING` logs the tier's throughput every
+/// `REST_LOG_EVERY` jobs (time since the first Rest job was taken).
+fn finish_rest(shared: &Shared) {
+    let mut q = shared.queues.lock().unwrap();
+    q.rest_done += 1;
+    if q.rest_done.is_multiple_of(REST_LOG_EVERY)
+        && std::env::var_os("DV_TIMING").is_some()
+        && let Some(t0) = q.rest_started
+    {
+        let secs = t0.elapsed().as_secs_f64();
+        eprintln!(
+            "dv: rest tier {} done in {secs:.1} s ({:.0}/s)",
+            q.rest_done,
+            q.rest_done as f64 / secs.max(0.001)
+        );
+    }
 }
 
 fn take_from_queues(q: &mut Queues, takes_video: bool) -> Option<(Tier, PreviewJob)> {
@@ -423,9 +483,9 @@ fn worker(
         Ok(c) => Some(c),
         Err(e) => {
             CACHE_UNAVAILABLE_LOGGED.call_once(|| {
-                eprintln!(
+                logging::log(format!(
                     "dv: preview cache unavailable ({e}); previews will be made but not cached"
-                );
+                ));
             });
             None
         }
@@ -447,12 +507,15 @@ fn worker(
         if made.colors_decoded {
             shared.color_decodes.fetch_add(1, Ordering::SeqCst);
         }
-        if tier == Tier::Picks {
-            finish_pick(&shared, job.serial);
+        match tier {
+            Tier::Picks => finish_pick(&shared, job.serial),
+            Tier::Rest => finish_rest(&shared),
+            Tier::Demand => {}
         }
         if tx
             .send(PreviewMsg {
                 serial: job.serial,
+                scan_gen: job.scan_gen,
                 rel_path: job.entry.rel_path.clone(),
                 tier,
                 result: made.result,
@@ -483,6 +546,7 @@ fn worker(
         if tx
             .send(PreviewMsg {
                 serial: job.serial,
+                scan_gen: job.scan_gen,
                 rel_path: job.entry.rel_path.clone(),
                 tier,
                 result: Ok(None),
@@ -526,10 +590,10 @@ fn colors_for_tile(
 fn lookup_colors(c: &Cache, key: &FileKey) -> Option<[ColorSlot; SLOTS]> {
     c.colors_lookup(key.serial, key.rel_path, key.size, key.modified)
         .unwrap_or_else(|e| {
-            eprintln!(
+            logging::log(format!(
                 "dv: color lookup failed for {}: {e}",
                 key.rel_path.display()
-            );
+            ));
             None
         })
 }
@@ -554,10 +618,10 @@ fn make_tile(mut cache: Option<&mut Cache>, job: &PreviewJob, tier: Tier) -> Mad
 
     if let Some(c) = cache.as_deref() {
         let found = c.lookup(&key).unwrap_or_else(|e| {
-            eprintln!(
+            logging::log(format!(
                 "dv: cache lookup failed for {}: {e}; making the preview again",
                 job.entry.rel_path.display()
-            );
+            ));
             Lookup::Miss
         });
         match found {
@@ -600,7 +664,10 @@ fn make_tile(mut cache: Option<&mut Cache>, job: &PreviewJob, tier: Tier) -> Mad
             if let Some(c) = cache.as_deref_mut()
                 && let Err(e) = c.store(&key, &thumb)
             {
-                eprintln!("dv: could not cache {}: {e}", job.entry.rel_path.display());
+                logging::log(format!(
+                    "dv: could not cache {}: {e}",
+                    job.entry.rel_path.display()
+                ));
             }
             if want_tile {
                 return Made::tile(tile_from_jpeg(&thumb.jpeg).map(Some), thumb.jpeg);
@@ -655,10 +722,10 @@ fn store_colors(cache: Option<&mut Cache>, key: &FileKey, colors: &[ColorSlot; S
     if let Some(c) = cache
         && let Err(e) = c.colors_store(key.serial, key.rel_path, key.size, key.modified, colors)
     {
-        eprintln!(
+        logging::log(format!(
             "dv: could not cache colors of {}: {e}",
             key.rel_path.display()
-        );
+        ));
     }
 }
 
@@ -708,6 +775,7 @@ mod tests {
         let meta = std::fs::metadata(&full).unwrap();
         PreviewJob {
             serial: 0xF00D_CAFE,
+            scan_gen: 0,
             root: root.to_path_buf(),
             entry: FileEntry {
                 rel_path: PathBuf::from(rel),
@@ -810,6 +878,32 @@ mod tests {
         let cache = Cache::open(cache_dir.path()).unwrap();
         let p = job(drive.path(), "p.jpg", FileKind::Photo);
         assert!(lookup_colors(&cache, &file_key(&p)).is_some());
+    }
+
+    #[test]
+    fn every_message_carries_its_jobs_scan_generation() {
+        let drive = tempfile::tempdir().unwrap();
+        let cache_dir = tempfile::tempdir().unwrap();
+        std::fs::write(drive.path().join("p.jpg"), jpg_bytes(400, 300)).unwrap();
+        std::fs::write(drive.path().join("r.jpg"), jpg_bytes(400, 300)).unwrap();
+        let (tx, rx) = mpsc::channel();
+        let pipe = Pipeline::start(cache_dir.path().to_path_buf(), 1, tx, Arc::new(|| {}));
+        let mut p = job(drive.path(), "p.jpg", FileKind::Photo);
+        p.scan_gen = 5;
+        let mut r = job(drive.path(), "r.jpg", FileKind::Photo);
+        r.scan_gen = 6;
+        pipe.submit(Tier::Picks, vec![p]);
+        pipe.submit(Tier::Rest, vec![r]);
+        let msgs = collect_all(&rx, 3);
+        pipe.shutdown();
+        let seen: Vec<(&str, bool, u32)> = msgs
+            .iter()
+            .map(|m| (m.rel_path.to_str().unwrap(), m.colors_only, m.scan_gen))
+            .collect();
+        assert_eq!(
+            seen,
+            [("p.jpg", false, 5), ("p.jpg", true, 5), ("r.jpg", false, 6)]
+        );
     }
 
     #[test]
@@ -1075,6 +1169,7 @@ mod tests {
     fn fake_video(root: &std::path::Path, rel: &str) -> PreviewJob {
         PreviewJob {
             serial: 0xF00D_CAFE,
+            scan_gen: 0,
             root: root.to_path_buf(),
             entry: FileEntry {
                 rel_path: PathBuf::from(rel),
@@ -1139,6 +1234,9 @@ mod tests {
             picks_done: 0,
             picks_started: None,
             picks_open: HashMap::new(),
+            rest_open: HashMap::new(),
+            rest_done: 0,
+            rest_started: None,
             paused: false,
             stop: false,
         };
@@ -1291,11 +1389,14 @@ mod tests {
             Tier::Rest,
             vec![job(drive.path(), "r.jpg", FileKind::Photo)],
         );
+        let serial = job(drive.path(), "r.jpg", FileKind::Photo).serial;
+        assert_eq!(pipe.rest_pending_for(serial), 1);
         pipe.submit(
             Tier::Picks,
             vec![job(drive.path(), "r.jpg", FileKind::Photo)],
         );
         assert_eq!(pipe.pending(), (0, 1, 0), "moved from rest to picks");
+        assert_eq!(pipe.rest_pending_for(serial), 0, "promoted out of rest");
         // A second Picks or a Rest submit of the same file is skipped.
         pipe.submit(
             Tier::Picks,

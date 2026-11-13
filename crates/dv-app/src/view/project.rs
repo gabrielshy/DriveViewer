@@ -173,6 +173,27 @@ pub fn collage_button(s: &State, prefix: &str, serial: u32, f: &FileEntry) -> El
     })
 }
 
+/// Side of the video marker.
+pub const VIDEO_BADGE: f32 = 16.0;
+
+/// The video marker over a thumbnail's bottom-left corner: a 16 pt dark rounded square at 70
+/// percent opacity holding a light play triangle (drawn as a shape, so no font needs the
+/// glyph).
+pub fn video_badge(key: String) -> El {
+    let p = palette();
+    let triangle = rune::Shape::new().fill(vec![[0.0, 0.0], [7.0, 4.0], [0.0, 8.0]], p.text);
+    row()
+        .key(key)
+        .w(VIDEO_BADGE)
+        .h(VIDEO_BADGE)
+        .radius(RADIUS_CONTROL)
+        .fill(p.bg.alpha(0.7))
+        .center()
+        .pin(Some(6.0), None, None, Some(6.0))
+        // The triangle's mass sits left of its box; nudged right to look centered.
+        .child(rune::canvas(triangle).w(7.0).h(8.0).ml(1.0))
+}
+
 /// A thin bar of a file's colors, each as wide as its weight.
 pub fn color_bar(slots: &[ColorSlot; SLOTS]) -> El {
     let mut bar = row().w_full().h(4.0).radius(2.0).clip_rounded(2.0);
@@ -236,6 +257,9 @@ pub fn tile(s: &State, spec: &TileSpec) -> El {
         .child(collage_button(s, prefix, serial, f));
     if spec.star {
         image = image.child(star);
+    }
+    if f.kind == FileKind::Video {
+        image = image.child(video_badge(format!("{prefix}vbadge-{serial:08X}-{id}")));
     }
 
     let name = f
@@ -652,6 +676,77 @@ mod tests {
         assert_eq!(id.len(), 16);
         assert!(id.chars().all(|c| c.is_ascii_hexdigit()));
         assert_ne!(id, path_id(&PathBuf::from("y".repeat(121))));
+    }
+
+    /// The fixture with a video added to Dance Night (and made one of its card's picks), open
+    /// on the Project screen when `open`.
+    fn with_video(open: bool) -> rune::Runtime<State> {
+        let mut s = State::default();
+        crate::state::fixture(&mut s);
+        let video = PathBuf::from("Client Work\\2026.10.24 Dance Night\\Clip.MP4");
+        let project = PathBuf::from("F:\\Client Work\\2026.10.24 Dance Night");
+        let tree = s.drives[0].tree.as_mut().unwrap();
+        let p = tree.buckets[0]
+            .projects
+            .iter_mut()
+            .find(|p| p.path == project)
+            .unwrap();
+        p.files.push(FileEntry {
+            rel_path: video.clone(),
+            size: 10,
+            modified: std::time::UNIX_EPOCH,
+            kind: FileKind::Video,
+        });
+        let photo = p.files[0].rel_path.clone();
+        s.picks
+            .insert((0xF00D_CAFE, project.clone()), vec![photo, video]);
+        if open {
+            assert!(crate::state::open_project(&mut s, 0xF00D_CAFE, &project));
+        }
+        let mut rt = rune::Runtime::new(s, crate::view, (1440.0, 900.0), rune::Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt
+    }
+
+    fn keys(rt: &rune::Runtime<State>, prefix: &str) -> Vec<String> {
+        rt.elements()
+            .into_iter()
+            .filter_map(|e| e.key)
+            .filter(|k| k.starts_with(prefix))
+            .collect()
+    }
+
+    #[test]
+    fn a_video_tile_has_the_play_badge_and_a_photo_tile_none() {
+        let rt = with_video(true);
+        let video = "Client Work\\2026.10.24 Dance Night\\Clip.MP4";
+        let photo = "Client Work\\2026.10.24 Dance Night\\RAW\\DSC01.ARW";
+        assert!(rt.find(&format!("ptile-F00DCAFE-{video}")).is_some());
+        assert!(rt.find(&format!("ptile-F00DCAFE-{photo}")).is_some());
+        assert_eq!(
+            keys(&rt, "vbadge-"),
+            vec![format!("vbadge-F00DCAFE-{video}")],
+            "only the video's tile"
+        );
+        let rect = |key: String| {
+            rt.elements()
+                .into_iter()
+                .find(|e| e.key.as_deref() == Some(key.as_str()))
+                .map(|e| e.rect)
+                .unwrap()
+        };
+        let [x, y, w, h] = rect(format!("vbadge-F00DCAFE-{video}"));
+        let [tx, ty, _, th] = rect(format!("ptile-F00DCAFE-{video}"));
+        assert_eq!((w, h), (VIDEO_BADGE, VIDEO_BADGE));
+        assert!(x - tx < 10.0, "left edge");
+        assert!(y > ty && y + h < ty + th, "inside the tile, low");
+    }
+
+    #[test]
+    fn a_contact_sheet_video_pick_has_the_play_badge() {
+        let rt = with_video(false);
+        let card = "tile-F00DCAFE-2026.10.24 Dance Night";
+        assert_eq!(keys(&rt, "vbadge-"), vec![format!("vbadge-{card}-1")]);
     }
 
     #[test]

@@ -4,9 +4,10 @@
 
 use std::ffi::{OsStr, OsString};
 use std::io::{ErrorKind, Read};
-use std::path::Path;
-use std::process::{Command, Stdio};
-use std::sync::{Condvar, Mutex, OnceLock};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use crate::PreviewError;
@@ -193,6 +194,113 @@ impl Drop for FfmpegSlot {
     }
 }
 
+/// Every running decoder child process, so the app can kill them at shutdown or when their
+/// drive goes away: no child outlives the app or holds a handle on an unplugged drive.
+static CHILDREN: Mutex<Vec<(u64, Arc<ChildEntry>)>> = Mutex::new(Vec::new());
+static NEXT_CHILD: AtomicU64 = AtomicU64::new(1);
+
+struct ChildEntry {
+    child: Mutex<Child>,
+    /// The file the child reads.
+    path: PathBuf,
+    killed: AtomicBool,
+}
+
+impl ChildEntry {
+    fn kill(&self, reap: bool) {
+        self.killed.store(true, Ordering::SeqCst);
+        let mut c = self.child.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = c.kill();
+        if reap {
+            let _ = c.wait();
+        }
+    }
+}
+
+/// A child process in the registry; dropping it kills the child if it still runs and takes
+/// it out of the registry.
+pub struct RegisteredChild {
+    id: u64,
+    entry: Arc<ChildEntry>,
+}
+
+impl RegisteredChild {
+    /// Registers `child`, which reads the file at `path`.
+    pub fn register(child: Child, path: &Path) -> RegisteredChild {
+        let id = NEXT_CHILD.fetch_add(1, Ordering::SeqCst);
+        let entry = Arc::new(ChildEntry {
+            child: Mutex::new(child),
+            path: path.to_path_buf(),
+            killed: AtomicBool::new(false),
+        });
+        CHILDREN
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push((id, entry.clone()));
+        RegisteredChild { id, entry }
+    }
+
+    pub fn try_wait(&self) -> std::io::Result<Option<std::process::ExitStatus>> {
+        self.entry
+            .child
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .try_wait()
+    }
+
+    /// Kills the child and waits for it.
+    pub fn kill(&self) {
+        self.entry.kill(true);
+    }
+
+    /// `kill_children` or `kill_children_under` ended it.
+    pub fn was_killed(&self) -> bool {
+        self.entry.killed.load(Ordering::SeqCst)
+    }
+}
+
+impl Drop for RegisteredChild {
+    fn drop(&mut self) {
+        CHILDREN
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|(id, _)| *id != self.id);
+        if matches!(self.try_wait(), Ok(None)) {
+            self.entry.kill(true);
+        }
+    }
+}
+
+/// Kills every registered child and waits for each to end (app shutdown). Returns how many.
+pub fn kill_children() -> usize {
+    let all: Vec<Arc<ChildEntry>> = CHILDREN
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .map(|(_, e)| e.clone())
+        .collect();
+    for e in &all {
+        e.kill(true);
+    }
+    all.len()
+}
+
+/// Kills the registered children reading files under `root` (a drive that went away) without
+/// waiting: the worker that owns each one reaps it. Returns how many.
+pub fn kill_children_under(root: &Path) -> usize {
+    let hit: Vec<Arc<ChildEntry>> = CHILDREN
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .filter(|(_, e)| e.path.starts_with(root))
+        .map(|(_, e)| e.clone())
+        .collect();
+    for e in &hit {
+        e.kill(false);
+    }
+    hit.len()
+}
+
 /// Reads a child pipe to the end on its own thread, so a full pipe never blocks the child.
 fn drain<R: Read + Send + 'static>(pipe: Option<R>) -> std::thread::JoinHandle<Vec<u8>> {
     std::thread::spawn(move || {
@@ -249,13 +357,14 @@ fn run_ffmpeg(
     };
     let stdout = drain(child.stdout.take());
     let stderr = drain(child.stderr.take());
+    // In the registry, so shutdown and drive removal can kill it.
+    let child = RegisteredChild::register(child, path);
     let started = Instant::now();
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break status,
             Ok(None) if started.elapsed() >= FFMPEG_TIMEOUT => {
-                let _ = child.kill();
-                let _ = child.wait();
+                child.kill();
                 let _ = stdout.join();
                 let _ = stderr.join();
                 return Err(PreviewError::Io(std::io::Error::new(
@@ -265,14 +374,20 @@ fn run_ffmpeg(
             }
             Ok(None) => std::thread::sleep(FFMPEG_POLL),
             Err(e) => {
-                let _ = child.kill();
-                let _ = child.wait();
+                child.kill();
                 return Err(PreviewError::Io(e));
             }
         }
     };
     let out = stdout.join().unwrap_or_default();
     let err = stderr.join().unwrap_or_default();
+    if child.was_killed() {
+        // Stopped by shutdown or an unplugged drive: not a verdict on the file.
+        return Err(PreviewError::Io(std::io::Error::new(
+            ErrorKind::Interrupted,
+            "ffmpeg stopped",
+        )));
+    }
     if !status.success() {
         // A yanked drive makes ffmpeg fail too; that is not a verdict on the file.
         std::fs::metadata(path)?;
@@ -505,6 +620,52 @@ mod shell {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A child that runs about 30 s unless killed.
+    #[cfg(windows)]
+    fn long_child() -> Child {
+        Command::new("ping")
+            .args(["-n", "30", "127.0.0.1"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap()
+    }
+
+    #[cfg(windows)]
+    fn ends_within(c: &RegisteredChild, within: Duration) -> bool {
+        let deadline = Instant::now() + within;
+        while Instant::now() < deadline {
+            if matches!(c.try_wait(), Ok(Some(_))) {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        false
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn children_under_a_removed_drive_are_killed_and_others_kept() {
+        let gone = Path::new(r"Q:\dv-test-gone");
+        let kept_root = Path::new(r"Q:\dv-test-kept");
+        let a = RegisteredChild::register(long_child(), &gone.join("a.mp4"));
+        let b = RegisteredChild::register(long_child(), &kept_root.join("b.mp4"));
+        assert_eq!(kill_children_under(gone), 1);
+        assert!(ends_within(&a, Duration::from_secs(5)));
+        assert!(a.was_killed() && !b.was_killed());
+        assert!(
+            matches!(b.try_wait(), Ok(None)),
+            "the other drive's child runs on"
+        );
+        // Dropping a registered child that still runs kills it.
+        drop(b);
+        assert_eq!(
+            kill_children_under(kept_root),
+            0,
+            "dropped from the registry"
+        );
+    }
 
     #[test]
     fn crop_black_borders_removes_letterbox_rows_and_columns() {

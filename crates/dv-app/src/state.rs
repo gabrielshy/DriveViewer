@@ -1,5 +1,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant};
 
@@ -11,14 +13,16 @@ use dv_scan::{
     Bucket, Date, FileEntry, FileKind, PICKS, Progress, Project, ScanMsg, Stats, Tree,
     contact_sheet_picks, hash_candidates, scan_in_background,
 };
-use rune::{Image, ImageCache, TextEdit, Tx, Waker};
+use rune::{AppHandle, Image, ImageCache, TextEdit, Tx, Waker};
 
-use crate::cache_ops::{CacheCmd, CacheOps, ColorsMsg, Replies, StarsMsg};
+use crate::cache_ops::{CacheCmd, CacheMsg, CacheOps, ColorsMsg, Replies, SettingsMsg, StarsMsg};
 use crate::collage::{Collage, live_path};
 use crate::colors::{self, ColorIndex, ColorQuery, ColorResult};
 use crate::info::{self, InfoMsg};
+use crate::logging;
 use crate::previews::{Pipeline, PreviewJob, PreviewMsg, Tier};
 use crate::project::{ProjectModel, View, carry_shown, group_files, shot_range, show_more};
+use crate::settings::Settings;
 use crate::storage::{HashRun, HkKind, Recorded, StorageModel, settle};
 
 /// Hashing threads for duplicate candidates; separate from the preview workers. Two, so the
@@ -145,8 +149,42 @@ pub struct State {
     rx: Option<Receiver<(u32, u32, ScanMsg)>>,
     prx: Option<Receiver<PreviewMsg>>,
     srx: Option<Receiver<StarsMsg>>,
+    /// Persisted settings: defaults until the cache thread's `SettingsMsg::Loaded` arrives.
+    pub settings: Settings,
+    /// A `set_setting` ran: a late `Loaded` must not overwrite the user's change.
+    settings_touched: bool,
+    settings_rx: Option<Receiver<SettingsMsg>>,
+    /// The first `SettingsMsg::Loaded` arrived (the tray toggle waits for it).
+    settings_loaded: bool,
+    /// Writes or removes the Start with Windows registry value. Set by `setup` only when
+    /// `main` installed one (a normal windowed launch); `None` in tests and headless runs.
+    pub(crate) autostart_writer: Option<AutostartWriter>,
+    /// The `dv-autostart` thread's queue, started by the first registry request.
+    autostart_tx: Option<Sender<AutostartCmd>>,
     /// The cache-writer thread: every star read and write goes through it.
     cache_ops: Option<CacheOps>,
+    /// Usage replies from the cache thread.
+    usage_rx: Option<Receiver<CacheMsg>>,
+    /// Bytes of cached thumbnails, from the cache thread's latest `CacheMsg::Usage`.
+    pub cache_bytes: Option<u64>,
+    /// Bytes of cached thumbnails per drive serial, from the same reply.
+    pub cache_by_drive: Vec<(u32, u64)>,
+    /// The cache directory, set by `setup` (the Settings screen shows it).
+    pub cache_location: Option<PathBuf>,
+    /// When "Clear cache" was pressed once; a second press within `CLEAR_CONFIRM` clears.
+    clear_armed: Option<Instant>,
+    /// Thumbnails shown since the last `Touch`, sent in batches by `poll`.
+    touched: Vec<(u32, PathBuf)>,
+    /// `poll` clock when `touched` started filling.
+    touched_since: Option<f64>,
+    /// The startup eviction (`STARTUP_EVICT_SECS` after start) was sent.
+    startup_evicted: bool,
+    /// Drives whose scan finished and whose eviction waits for their Rest tier to drain, with
+    /// the scan generation it is for. `poll` sends each once.
+    evict_waiting: HashMap<u32, u32>,
+    /// Test-only: stands in for the pipeline's queued Rest jobs of every drive.
+    #[cfg(test)]
+    pub(crate) test_rest_pending: Option<usize>,
     drx: Option<Receiver<DriveEvent>>,
     watcher: Option<dv_drives::WatchHandle>,
     /// Shared scan channel and waker, set by `setup`; `None` in tests that never ran it.
@@ -267,17 +305,196 @@ impl State {
     }
 }
 
+/// The running app's handle, set by `main` for a windowed run only: tests and headless runs
+/// (`--snap`, `--tree`, `--script`) never set it, so nothing there raises a window.
+static APP: OnceLock<AppHandle<State>> = OnceLock::new();
+/// Started with `--background` (at login): no window until the user or a plugged drive asks.
+static BACKGROUND: AtomicBool = AtomicBool::new(false);
+/// A window was shown at least once this session.
+static EVER_SHOWN: AtomicBool = AtomicBool::new(false);
+
+/// Stores the app's handle for `apply_drive` and the tray. A windowed launch that is not in the
+/// background counts as shown. Only the first call takes effect.
+pub fn set_app_handle(handle: AppHandle<State>, background: bool) {
+    if APP.set(handle).is_ok() {
+        BACKGROUND.store(background, Ordering::SeqCst);
+        if !background {
+            note_shown();
+        }
+    }
+}
+
+/// The running app's handle; `None` in tests and headless runs.
+pub fn app_handle() -> Option<&'static AppHandle<State>> {
+    APP.get()
+}
+
+/// Records that a window was (or is being) shown this session.
+pub fn note_shown() {
+    EVER_SHOWN.store(true, Ordering::SeqCst);
+}
+
+/// Whether a drive arrival should show and focus the hidden window. A drive not connected
+/// before in this session raises a hidden window. A re-arrival of a serial already seen raises
+/// only an app started in the background that has never shown a window (the user logged in
+/// with the drive attached, then re-plugged it); otherwise it does not steal focus. A visible
+/// window is never raised.
+pub fn should_raise(
+    seen_before: bool,
+    window_visible: bool,
+    background: bool,
+    ever_shown: bool,
+) -> bool {
+    if window_visible {
+        return false;
+    }
+    !seen_before || (background && !ever_shown)
+}
+
+/// Raises the window for an arrival when `should_raise` says so. No-op without an app handle.
+fn maybe_raise(seen_before: bool, letter: char) {
+    let Some(h) = app_handle() else {
+        return;
+    };
+    let raise = should_raise(
+        seen_before,
+        h.is_visible(),
+        BACKGROUND.load(Ordering::SeqCst),
+        EVER_SHOWN.load(Ordering::SeqCst),
+    );
+    if raise {
+        logging::log(format!("dv: drive {letter}: arrived; showing the window"));
+        note_shown();
+        h.open();
+    }
+}
+
+/// Stops the workers when the app quits (`App::on_quit`), in an order that protects the stars:
+/// 1. The cache thread flushes first (at most `FLUSH_WAIT`): a running eviction or clear stops
+///    between files, the star writes and settings saves queued so far run, and a pending
+///    `stars.json` is written at once.
+/// 2. The decoder children (ffmpeg) are killed, then the preview pipeline, the hasher, the
+///    drive watcher and the cache thread are stopped together, each joined on its own helper
+///    thread, waited for at most `SHUTDOWN_WAIT` in all; a worker stuck on a slow drive is
+///    left to the process exit. Children a worker started meanwhile are killed last.
+pub fn shutdown(s: &mut State) {
+    let pipeline = s.pipeline.take();
+    let hasher = s.hasher.take();
+    let watcher = s.watcher.take();
+    let cache_ops = s.cache_ops.take();
+    let started = Instant::now();
+    if let Some(c) = cache_ops.as_ref()
+        && !c.flush(FLUSH_WAIT)
+    {
+        logging::log(format!(
+            "dv: the cache thread did not confirm its flush within {} ms",
+            FLUSH_WAIT.as_millis()
+        ));
+    }
+    dv_preview::video::kill_children();
+    let mut parts: Vec<StopPart> = Vec::new();
+    if let Some(p) = pipeline {
+        parts.push(("previews", Box::new(move || p.shutdown())));
+    }
+    if let Some(h) = hasher {
+        parts.push(("hasher", Box::new(move || h.shutdown())));
+    }
+    if let Some(w) = watcher {
+        parts.push(("watcher", Box::new(move || w.stop())));
+    }
+    if let Some(c) = cache_ops {
+        parts.push(("cache", Box::new(move || c.shutdown())));
+    }
+    let busy = stop_within(parts, SHUTDOWN_WAIT);
+    let killed = dv_preview::video::kill_children();
+    if busy.is_empty() {
+        logging::log(format!(
+            "dv: workers stopped in {} ms",
+            started.elapsed().as_millis()
+        ));
+    } else {
+        logging::log(format!(
+            "dv: still busy after {} ms: {}; exiting anyway",
+            started.elapsed().as_millis(),
+            busy.join(", ")
+        ));
+    }
+    if killed > 0 {
+        logging::log(format!("dv: stopped {killed} decoder processes at exit"));
+    }
+}
+
+/// A worker's name and how to stop it.
+type StopPart = (&'static str, Box<dyn FnOnce() + Send>);
+
+/// Runs each stop on its own thread and waits for all of them, at most `within` in all.
+/// Returns the names of those still running.
+fn stop_within(parts: Vec<StopPart>, within: Duration) -> Vec<&'static str> {
+    let deadline = Instant::now() + within;
+    let (done_tx, done_rx) = mpsc::channel::<&'static str>();
+    let mut busy: Vec<&'static str> = Vec::new();
+    for (name, stop) in parts {
+        let tx = done_tx.clone();
+        let spawned = std::thread::Builder::new()
+            .name(format!("dv-stop-{name}"))
+            .spawn(move || {
+                stop();
+                let _ = tx.send(name);
+            });
+        match spawned {
+            Ok(_) => busy.push(name),
+            Err(e) => logging::log(format!("dv: could not stop {name}: {e}")),
+        }
+    }
+    drop(done_tx);
+    while !busy.is_empty() {
+        match done_rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+            Ok(name) => busy.retain(|n| *n != name),
+            Err(_) => break,
+        }
+    }
+    busy
+}
+
+/// The longest `shutdown` waits for the cache thread's flush.
+pub const FLUSH_WAIT: Duration = Duration::from_millis(1500);
+/// The longest `shutdown` then waits for the workers.
+pub const SHUTDOWN_WAIT: Duration = Duration::from_secs(3);
+
 /// The cache directory every cache user shares: `DV_CACHE_DIR` when set (acceptance runs point
 /// it at a temp folder so they never touch the user's stars or previews), else
 /// `Cache::default_dir()`, else a temp folder.
+/// A `DV_CACHE_DIR` that is relative, or on a drive the app views (it would then write there),
+/// is ignored with a log line.
 pub fn cache_dir() -> PathBuf {
     if let Some(dir) = std::env::var_os("DV_CACHE_DIR").filter(|d| !d.is_empty()) {
-        return PathBuf::from(dir);
+        let dir = PathBuf::from(dir);
+        let letters: Vec<char> = dv_drives::candidates().iter().map(|d| d.letter).collect();
+        match override_problem(&dir, &letters) {
+            None => return dir,
+            Some(why) => logging::log(format!(
+                "dv: ignoring DV_CACHE_DIR {}: {why}; using the default cache folder",
+                dir.display()
+            )),
+        }
     }
     Cache::default_dir().unwrap_or_else(|| {
-        eprintln!("dv: no local data directory; previews will not be cached");
+        logging::log("dv: no local data directory; previews will not be cached");
         std::env::temp_dir().join("DriveViewer")
     })
+}
+
+/// Why `dir` cannot be the cache directory, if it cannot: relative, or on one of the viewed
+/// drives' `letters`.
+fn override_problem(dir: &Path, letters: &[char]) -> Option<&'static str> {
+    if !dir.is_absolute() {
+        return Some("not an absolute path");
+    }
+    let mut chars = dir.as_os_str().to_str().unwrap_or("").chars();
+    let letter = chars.next().filter(|_| chars.next() == Some(':'));
+    letter
+        .filter(|l| letters.iter().any(|v| v.eq_ignore_ascii_case(l)))
+        .map(|_| "it is on a drive DriveViewer views")
 }
 
 /// Runs once, before the first frame. Lists drives and starts one scan per drive. Messages
@@ -287,6 +504,12 @@ pub fn setup(s: &mut State, wake: Waker) {
     let (ptx, prx) = mpsc::channel::<PreviewMsg>();
     s.prx = Some(prx);
     let cache_dir = cache_dir();
+    // Unit tests keep the process-wide log and panic hook out of their temp folders.
+    #[cfg(not(test))]
+    logging::init(&cache_dir);
+    // Only a normal windowed launch installed a writer (`main`); tests and headless runs
+    // change the setting in the state and the database only.
+    s.autostart_writer = AUTOSTART_WRITER.get().copied();
     s.pipeline = Some(Pipeline::start(
         cache_dir.clone(),
         preview_workers(),
@@ -312,14 +535,23 @@ pub fn setup(s: &mut State, wake: Waker) {
     let (drag_tx, drag_rx) = mpsc::channel::<DragOutcome>();
     s.drag_tx = Some(drag_tx);
     s.drag_rx = Some(drag_rx);
+    let (setx, setrx) = mpsc::channel::<SettingsMsg>();
+    s.settings_rx = Some(setrx);
+    let (utx, urx) = mpsc::channel::<CacheMsg>();
+    s.usage_rx = Some(urx);
+    // A scene may have set its own (the Settings snapshot shows a stable path).
+    s.cache_location.get_or_insert_with(|| cache_dir.clone());
     s.cache_ops = Some(CacheOps::start(
         cache_dir,
         Replies {
             stars: stx,
             colors: ctx,
+            settings: setx,
+            cache: utx,
         },
         wake.clone(),
     ));
+    send_cache(s, CacheCmd::LoadSettings);
     let (itx, irx) = mpsc::channel::<InfoMsg>();
     s.itx = Some(itx);
     s.irx = Some(irx);
@@ -347,7 +579,7 @@ pub fn setup(s: &mut State, wake: Waker) {
     }
     let (dtx, drx) = mpsc::channel::<DriveEvent>();
     s.drx = Some(drx);
-    s.watcher = Some(dv_drives::watch(Duration::from_secs(2), initial, dtx, wake));
+    s.watcher = Some(dv_drives::watch_events(initial, dtx, wake));
 }
 
 /// Starts a scan of `root` for the drive with `serial`, whose view is already `Scanning`. A
@@ -386,10 +618,12 @@ fn start_scan(s: &mut State, serial: u32, root: PathBuf) {
             if let Err(e) = relay
                 && let Some(v) = s.drives.iter_mut().find(|d| d.drive.serial == serial)
             {
+                logging::log(format!("dv: could not start scan relay for {letter}: {e}"));
                 v.status = ScanStatus::Failed(format!("could not start scan relay: {e}"));
             }
         }
         Err(e) => {
+            logging::log(format!("dv: could not start scan of {letter}: {e}"));
             if let Some(v) = s.drives.iter_mut().find(|d| d.drive.serial == serial) {
                 v.status = ScanStatus::Failed(format!("could not start scan: {e}"));
             }
@@ -417,6 +651,7 @@ pub fn apply_drive(s: &mut State, e: DriveEvent) -> bool {
             let serial = d.serial;
             let letter = d.letter;
             let root = d.root();
+            let seen_before = s.drives.iter().any(|v| v.drive.serial == serial);
             if let Some(v) = s.drives.iter_mut().find(|v| v.drive.serial == serial) {
                 if v.status != ScanStatus::Disconnected {
                     return false;
@@ -439,6 +674,8 @@ pub fn apply_drive(s: &mut State, e: DriveEvent) -> bool {
             s.demand_order.retain(|(ser, _)| *ser != serial);
             load_stars(s, serial);
             start_scan(s, serial, root);
+            // After the scan started, so the window opens on a drive already scanning.
+            maybe_raise(seen_before, letter);
             true
         }
         DriveEvent::Removed(serial) => {
@@ -452,6 +689,8 @@ pub fn apply_drive(s: &mut State, e: DriveEvent) -> bool {
             // An open project on this drive stays open: its header says Disconnected and the
             // tiles already in `thumbs` keep drawing.
             v.status = ScanStatus::Disconnected;
+            // A decoder still reading the drive is killed, so it holds no handle on it.
+            dv_preview::video::kill_children_under(&v.drive.root());
             if let Some(p) = s.pipeline.as_ref() {
                 p.cancel(serial);
             }
@@ -506,6 +745,7 @@ pub fn apply_gen(s: &mut State, serial: u32, generation: u32, msg: ScanMsg) -> b
         plan_previews(s, serial);
         rebuild_storage(s, serial);
         queue_hashing(s, serial);
+        queue_evict(s, serial);
         rebuild_project(s, serial);
         drop_failed_visible(s, serial);
         refresh_visible_tiles(s, serial);
@@ -672,6 +912,7 @@ pub fn plan_previews(s: &mut State, serial: u32) {
         return;
     };
     let root = tree.root.clone();
+    let scan_gen = view.scan_gen;
     let mut pick_jobs = Vec::new();
     let mut rest_jobs = Vec::new();
     let mut picks_by_project = Vec::new();
@@ -686,6 +927,7 @@ pub fn plan_previews(s: &mut State, serial: u32) {
             for f in &picked {
                 pick_jobs.push(PreviewJob {
                     serial,
+                    scan_gen,
                     root: root.clone(),
                     entry: (*f).clone(),
                 });
@@ -709,6 +951,7 @@ pub fn plan_previews(s: &mut State, serial: u32) {
                 {
                     rest_jobs.push(PreviewJob {
                         serial,
+                        scan_gen,
                         root: root.clone(),
                         entry: f.clone(),
                     });
@@ -769,6 +1012,310 @@ fn load_stars(s: &mut State, serial: u32) {
     let seq = *seq;
     s.stars_inflight.insert(serial, seq);
     send_cache(s, CacheCmd::LoadStars { serial, seq });
+}
+
+/// One setting the user changed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SettingChange {
+    Autostart(bool),
+    KeepInTray(bool),
+    CacheCapGb(u32),
+}
+
+/// Applies a settings change to the state and sends `SaveSettings` to the cache thread.
+/// Turning Start with Windows on or off also writes or deletes the Run value, on a short-lived
+/// thread so the registry never runs on the UI thread. True when something changed.
+pub fn set_setting(s: &mut State, change: SettingChange) -> bool {
+    let before = s.settings.clone();
+    match change {
+        SettingChange::Autostart(on) => s.settings.autostart = on,
+        SettingChange::KeepInTray(on) => s.settings.keep_in_tray = on,
+        SettingChange::CacheCapGb(gb) => s.settings.cache_cap_gb = gb,
+    }
+    s.settings_touched = true;
+    if s.settings == before {
+        return false;
+    }
+    send_cache(s, CacheCmd::SaveSettings(s.settings.clone()));
+    // A lower cap applies at once; a higher one waits for the next eviction.
+    if let SettingChange::CacheCapGb(gb) = change
+        && gb < before.cache_cap_gb
+    {
+        request_evict(s);
+    }
+    // Only with an installed writer (a normal launch); tests and headless runs never reach
+    // the registry.
+    if let SettingChange::Autostart(on) = change {
+        send_autostart(s, AutostartCmd::Set(on));
+    }
+    true
+}
+
+/// Writes (`true`) or removes (`false`) the Start with Windows registry value.
+pub type AutostartWriter = fn(bool) -> std::io::Result<()>;
+
+static AUTOSTART_WRITER: OnceLock<AutostartWriter> = OnceLock::new();
+
+/// Installs the registry writer `setup` hands to the state. Called only by `main` for a normal
+/// (windowed, not headless) launch. Only the first call takes effect.
+pub fn install_autostart_writer(writer: AutostartWriter) {
+    let _ = AUTOSTART_WRITER.set(writer);
+}
+
+/// A request for the `dv-autostart` thread.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AutostartCmd {
+    /// The user turned the setting on or off.
+    Set(bool),
+    /// At startup, with the stored setting: rewrite a stale value when it is on, and only log
+    /// a value that exists while it is off.
+    Reconcile(bool),
+}
+
+/// Queues `cmd` for the `dv-autostart` thread, starting it on first use. One thread runs every
+/// registry request in order, so quick toggles cannot finish out of order. No-op without a
+/// writer.
+fn send_autostart(s: &mut State, cmd: AutostartCmd) {
+    let Some(writer) = s.autostart_writer else {
+        return;
+    };
+    if s.autostart_tx.is_none() {
+        let (tx, rx) = mpsc::channel::<AutostartCmd>();
+        let spawned = std::thread::Builder::new()
+            .name("dv-autostart".into())
+            .spawn(move || run_autostart(rx, writer));
+        match spawned {
+            Ok(_) => s.autostart_tx = Some(tx),
+            Err(e) => {
+                logging::log(format!("dv: could not start the autostart thread: {e}"));
+                return;
+            }
+        }
+    }
+    if let Some(tx) = s.autostart_tx.as_ref() {
+        let _ = tx.send(cmd);
+    }
+}
+
+/// The `dv-autostart` thread: of the requests waiting, the latest `Set` wins.
+fn run_autostart(rx: Receiver<AutostartCmd>, writer: AutostartWriter) {
+    while let Ok(first) = rx.recv() {
+        let mut cmds = vec![first];
+        cmds.extend(rx.try_iter());
+        let last_set = cmds.iter().rev().find_map(|c| match c {
+            AutostartCmd::Set(on) => Some(*on),
+            AutostartCmd::Reconcile(_) => None,
+        });
+        match last_set {
+            Some(on) => {
+                if let Err(e) = writer(on) {
+                    logging::log(format!("dv: could not update Start with Windows: {e}"));
+                }
+            }
+            None => {
+                for c in cmds {
+                    if let AutostartCmd::Reconcile(on) = c {
+                        reconcile_autostart(on, writer);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Startup check of the Run value against the stored setting and this executable.
+fn reconcile_autostart(on: bool, writer: AutostartWriter) {
+    let registered = crate::settings::autostart_value();
+    if on {
+        let Ok(exe) = std::env::current_exe() else {
+            return;
+        };
+        let want = crate::settings::run_value(&exe);
+        if registered.as_deref() != Some(want.as_str()) {
+            match writer(true) {
+                Ok(()) => logging::log(format!(
+                    "dv: Start with Windows was {registered:?}; now {want:?}"
+                )),
+                Err(e) => logging::log(format!("dv: could not update Start with Windows: {e}")),
+            }
+        }
+    } else if let Some(v) = registered {
+        logging::log(format!(
+            "dv: Start with Windows is off, but a Run value exists ({v:?}); left alone"
+        ));
+    }
+}
+
+/// The thumbnail cap choices on the Settings screen, in GB.
+pub const CAP_CHOICES: [u32; 5] = [1, 2, 4, 8, 16];
+/// How long the first "Clear cache" press waits for the second.
+pub const CLEAR_CONFIRM: Duration = Duration::from_secs(4);
+/// Seconds after start before the first eviction, so startup's disk work goes first.
+pub const STARTUP_EVICT_SECS: f64 = 30.0;
+/// Shown thumbnails batched per `Touch`.
+pub const TOUCH_BATCH: usize = 256;
+/// Seconds a smaller `Touch` batch waits before it is sent anyway.
+pub const TOUCH_SECS: f64 = 5.0;
+
+/// The cap in bytes (decimal GB, as the screen shows them).
+pub fn cap_bytes(gb: u32) -> u64 {
+    gb as u64 * 1_000_000_000
+}
+
+/// Serials of the connected drives, sorted: the eviction never touches their thumbnails.
+fn connected_serials(s: &State) -> Vec<u32> {
+    let mut out: Vec<u32> = s
+        .drives
+        .iter()
+        .filter(|d| d.status != ScanStatus::Disconnected)
+        .map(|d| d.drive.serial)
+        .collect();
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// Bytes of cached thumbnails that belong to connected drives, from the latest usage reply.
+pub fn connected_cache_bytes(s: &State) -> u64 {
+    s.cache_by_drive
+        .iter()
+        .filter(|(serial, _)| s.is_connected(*serial))
+        .map(|(_, b)| b)
+        .sum()
+}
+
+/// Asks the cache thread to bring the thumbnails of unplugged drives under the cap.
+fn request_evict(s: &mut State) {
+    let cmd = CacheCmd::Evict {
+        cap_bytes: cap_bytes(s.settings.cache_cap_gb),
+        connected: connected_serials(s),
+    };
+    send_cache(s, cmd);
+}
+
+/// After a scan's `Done`: the drive's eviction waits until its Rest tier is drained (`poll`
+/// checks). A new scan replaces an earlier wait.
+fn queue_evict(s: &mut State, serial: u32) {
+    if let Some(generation) = s
+        .drives
+        .iter()
+        .find(|d| d.drive.serial == serial)
+        .map(|d| d.scan_gen)
+    {
+        s.evict_waiting.insert(serial, generation);
+    }
+}
+
+/// Rest jobs of one drive still queued in the preview pipeline.
+fn rest_pending(s: &State, serial: u32) -> usize {
+    #[cfg(test)]
+    if let Some(n) = s.test_rest_pending {
+        return n;
+    }
+    s.pipeline
+        .as_ref()
+        .map_or(0, |p| p.rest_pending_for(serial))
+}
+
+/// Opens the Settings screen and asks the cache thread for the thumbnails' size.
+pub fn open_settings(s: &mut State) {
+    s.view = View::Settings;
+    s.project = None;
+    s.clear_armed = None;
+    send_cache(s, CacheCmd::Usage);
+}
+
+impl State {
+    /// "Clear cache" was pressed once and waits for the confirming press.
+    pub fn clear_armed(&self) -> bool {
+        self.clear_armed.is_some()
+    }
+
+    /// The stored settings arrived from the cache thread.
+    pub fn settings_loaded(&self) -> bool {
+        self.settings_loaded
+    }
+}
+
+/// The least time between the two "Clear cache" presses: a double-click is not a confirmation.
+pub const CLEAR_MIN_GAP: Duration = Duration::from_millis(400);
+
+/// A press of "Clear cache" at `now`. The first press only arms it; a second press at least
+/// `CLEAR_MIN_GAP` and less than `CLEAR_CONFIRM` later sends `Clear` (thumbnails and their
+/// rows; stars, settings and hashes stay). A press sooner is ignored; one after the window arms
+/// it again. True when something changed.
+pub fn press_clear(s: &mut State, now: Instant) -> bool {
+    match s.clear_armed {
+        Some(at) if now.saturating_duration_since(at) < CLEAR_MIN_GAP => return false,
+        Some(at) if now.saturating_duration_since(at) < CLEAR_CONFIRM => {
+            s.clear_armed = None;
+            send_cache(s, CacheCmd::Clear);
+        }
+        _ => s.clear_armed = Some(now),
+    }
+    true
+}
+
+/// The cache's share of `poll`: the startup eviction, the evictions waiting for a drive's Rest
+/// tier, the batched `Touch` and the end of an unconfirmed "Clear cache". True when the screen
+/// changed (only the clear button's label can).
+fn poll_cache(s: &mut State, now: f64, tx: &mut Tx) -> bool {
+    if !s.startup_evicted {
+        if now >= STARTUP_EVICT_SECS {
+            s.startup_evicted = true;
+            request_evict(s);
+        } else {
+            tx.wake_after(Duration::from_secs_f64(STARTUP_EVICT_SECS - now));
+        }
+    }
+    if !s.evict_waiting.is_empty() {
+        let ready: Vec<(u32, u32)> = s
+            .evict_waiting
+            .iter()
+            .map(|(&serial, &generation)| (serial, generation))
+            .filter(|&(serial, _)| {
+                rest_pending(s, serial) == 0 && previews_pending(s, serial) == (0, 0)
+            })
+            .collect();
+        let mut send = false;
+        for (serial, generation) in ready {
+            s.evict_waiting.remove(&serial);
+            send |= s
+                .drives
+                .iter()
+                .any(|d| d.drive.serial == serial && d.scan_gen == generation);
+        }
+        if send {
+            request_evict(s);
+        }
+    }
+    if !s.touched.is_empty() {
+        let since = *s.touched_since.get_or_insert(now);
+        if s.touched.len() >= TOUCH_BATCH || now - since >= TOUCH_SECS {
+            let keys = std::mem::take(&mut s.touched);
+            s.touched_since = None;
+            send_cache(s, CacheCmd::Touch(keys));
+        } else {
+            tx.wake_after(Duration::from_secs_f64(TOUCH_SECS - (now - since)));
+        }
+    }
+    // Leaving the Settings screen disarms "Clear cache" (nothing else shows it).
+    if s.view != View::Settings {
+        s.clear_armed = None;
+    }
+    match s.clear_armed {
+        Some(at) => {
+            let elapsed = at.elapsed();
+            if elapsed >= CLEAR_CONFIRM {
+                s.clear_armed = None;
+                s.view == View::Settings
+            } else {
+                tx.wake_after(CLEAR_CONFIRM - elapsed);
+                false
+            }
+        }
+        None => false,
+    }
 }
 
 /// After a scan's `Done`: the drive's old color entries go (files may have changed or gone)
@@ -1124,6 +1671,7 @@ fn replan_picks(s: &mut State, serial: u32, only: Option<&Path>) -> bool {
         return false;
     };
     let done = view.status == ScanStatus::Done;
+    let scan_gen = view.scan_gen;
     let Some(tree) = view.tree.as_ref() else {
         return false;
     };
@@ -1180,6 +1728,7 @@ fn replan_picks(s: &mut State, serial: u32, only: Option<&Path>) -> bool {
             s.thumbs.insert(tk, ThumbState::Pending);
             jobs.push(PreviewJob {
                 serial,
+                scan_gen,
                 root: root.clone(),
                 entry: f.clone(),
             });
@@ -1270,7 +1819,7 @@ fn spawn_info(s: &State, serial: u32, root: PathBuf, rel: PathBuf, samples: info
     if let (Some(tx), Some(wake)) = (s.itx.clone(), s.wake.clone())
         && let Err(e) = info::spawn(serial, root, rel, samples, tx, wake)
     {
-        eprintln!("dv: could not start the project info worker: {e}");
+        logging::log(format!("dv: could not start the project info worker: {e}"));
     }
 }
 
@@ -1559,7 +2108,7 @@ pub fn file_drag_paths(s: &State, serial: u32, rel_path: &Path) -> Vec<PathBuf> 
 /// makes `poll` show its note on the tray for `DRAG_NOTE_SECS`. True (the tray may change).
 pub fn apply_drag(s: &mut State, outcome: DragOutcome) -> bool {
     if let DragOutcome::Failed(why) = &outcome {
-        eprintln!("dv: drag-out failed: {why}");
+        logging::log(format!("dv: drag-out failed: {why}"));
     }
     s.drag_fresh = outcome != DragOutcome::Cancelled;
     s.last_drag = Some(outcome);
@@ -1749,12 +2298,14 @@ pub fn start_hashing(s: &mut State, serial: u32) {
     };
     let root = d.drive.root();
     let letter = d.drive.letter;
+    let scan_gen = d.scan_gen;
     let sets = hash_candidates(tree);
     let jobs: Vec<HashJob> = sets
         .iter()
         .flatten()
         .map(|f| HashJob {
             serial,
+            scan_gen,
             root: root.clone(),
             entry: f.clone(),
         })
@@ -1836,10 +2387,10 @@ pub fn apply_hashes(s: &mut State, msgs: Vec<HashMsg>) -> bool {
     let mut completed: HashMap<u32, Vec<usize>> = HashMap::new();
     let mut changed = false;
     for m in msgs {
-        let done = s
-            .drives
-            .iter()
-            .any(|d| d.drive.serial == m.serial && d.status == ScanStatus::Done);
+        // A result from an earlier scan (the drive was re-plugged since) is dropped.
+        let done = s.drives.iter().any(|d| {
+            d.drive.serial == m.serial && d.status == ScanStatus::Done && d.scan_gen == m.scan_gen
+        });
         if !done {
             continue;
         }
@@ -1903,13 +2454,14 @@ fn drive_root(s: &State, serial: u32) -> Option<PathBuf> {
 /// (the pipeline would skip a queued duplicate anyway). Nothing happens while the drive is
 /// disconnected.
 fn request_tiles(s: &mut State, serial: u32, root: &Path, files: &[FileEntry]) -> usize {
-    let connected = s
+    let Some(scan_gen) = s
         .drives
         .iter()
-        .any(|d| d.drive.serial == serial && d.status != ScanStatus::Disconnected);
-    if !connected {
+        .find(|d| d.drive.serial == serial && d.status != ScanStatus::Disconnected)
+        .map(|d| d.scan_gen)
+    else {
         return 0;
-    }
+    };
     let mut jobs = Vec::new();
     for f in files {
         if f.kind == FileKind::Other {
@@ -1923,6 +2475,7 @@ fn request_tiles(s: &mut State, serial: u32, root: &Path, files: &[FileEntry]) -
         s.demand_order.push_back(key);
         jobs.push(PreviewJob {
             serial,
+            scan_gen,
             root: root.to_path_buf(),
             entry: f.clone(),
         });
@@ -2009,6 +2562,11 @@ pub fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     changed |= poll_colors(s, now, tx);
     changed |= poll_drag_watchdog(s, now, tx);
     changed |= poll_drag_note(s, now, tx);
+    changed |= poll_cache(s, now, tx);
+    if app_handle().is_some_and(|h| h.is_visible()) {
+        note_shown();
+    }
+    crate::tray::sync_state(s);
     start_waiting_hashing(s) | changed
 }
 
@@ -2027,7 +2585,9 @@ fn poll_drag_watchdog(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         tx.wake_after(Duration::from_secs_f64(left));
         return false;
     }
-    eprintln!("dv: drag-out did not report back in {DRAG_WATCHDOG_SECS} s; freeing the drag slot");
+    logging::log(format!(
+        "dv: drag-out did not report back in {DRAG_WATCHDOG_SECS} s; freeing the drag slot"
+    ));
     apply_drag(s, DragOutcome::Failed(DRAG_STUCK.into()))
 }
 
@@ -2098,6 +2658,31 @@ fn drain(s: &mut State) -> bool {
             changed |= apply_stars(s, m);
         }
     }
+    if let Some(rx) = s.settings_rx.as_ref() {
+        let pending: Vec<SettingsMsg> = rx.try_iter().collect();
+        for SettingsMsg::Loaded(loaded) in pending {
+            if !s.settings_touched && s.settings != loaded {
+                s.settings = loaded;
+                // Only the Settings screen shows them (the tray syncs on every poll).
+                changed |= s.view == View::Settings;
+            }
+            if !s.settings_loaded {
+                s.settings_loaded = true;
+                let on = s.settings.autostart;
+                send_autostart(s, AutostartCmd::Reconcile(on));
+            }
+        }
+    }
+    if let Some(urx) = s.usage_rx.as_ref() {
+        let pending: Vec<CacheMsg> = urx.try_iter().collect();
+        for CacheMsg::Usage { bytes, by_drive } in pending {
+            if s.cache_bytes != Some(bytes) || s.cache_by_drive != by_drive {
+                s.cache_bytes = Some(bytes);
+                s.cache_by_drive = by_drive;
+                changed |= s.view == View::Settings;
+            }
+        }
+    }
     if let Some(hrx) = s.hrx.as_ref() {
         let pending: Vec<HashMsg> = hrx.try_iter().collect();
         if !pending.is_empty() {
@@ -2142,6 +2727,14 @@ fn drain(s: &mut State) -> bool {
 }
 
 fn apply_preview(s: &mut State, m: PreviewMsg) -> bool {
+    // A result for a job made before the drive was re-plugged and rescanned is dropped whole:
+    // its tile, failure and colors describe the old scan.
+    if s.drives
+        .iter()
+        .any(|d| d.drive.serial == m.serial && d.scan_gen != m.scan_gen)
+    {
+        return false;
+    }
     if m.colors_only {
         if let Some(c) = m.colors {
             insert_colors(s, m.serial, m.rel_path, c);
@@ -2183,6 +2776,10 @@ fn apply_preview(s: &mut State, m: PreviewMsg) -> bool {
         // Not planned (a Rest-tier file we do not show yet, or a stale drive). Remember
         // nothing: Milestone 3 will index these for the Project screen.
         return false;
+    }
+    if matches!(m.result, Ok(Some(_))) {
+        // A tile read from (or just made into) the cache: recently used, for the eviction.
+        s.touched.push(key.clone());
     }
     let state = match m.result {
         Ok(Some(tile)) => match s.images.as_ref() {
@@ -2830,6 +3427,7 @@ mod tests {
         s.prx = Some(prx);
         ptx.send(PreviewMsg {
             serial: 1,
+            scan_gen: 0,
             rel_path: PathBuf::from("x.jpg"),
             tier: Tier::Rest,
             result: Err("nope".into()),
@@ -2847,6 +3445,7 @@ mod tests {
     fn msg(rel: &str, tier: Tier, result: Result<Option<Tile>, String>) -> PreviewMsg {
         PreviewMsg {
             serial: 1,
+            scan_gen: 0,
             rel_path: PathBuf::from(rel),
             tier,
             result,
@@ -2949,6 +3548,7 @@ mod tests {
         m.colors_only = true;
         let again = PreviewMsg {
             serial: m.serial,
+            scan_gen: m.scan_gen,
             rel_path: m.rel_path.clone(),
             tier: m.tier,
             result: Ok(None),
@@ -3098,6 +3698,57 @@ mod tests {
     }
 
     #[test]
+    fn a_preview_result_from_an_older_scan_generation_changes_nothing() {
+        let mut s = State::default();
+        fixture(&mut s);
+        s.drives[0].scan_gen = 2;
+        let rel = PathBuf::from("Gym\\Gym Edit Footage\\Gym Edit Footage-1.jpg");
+        let key = (FX, rel.clone());
+        s.thumbs.insert(key.clone(), ThumbState::Pending);
+        let stale = |colors_only: bool| PreviewMsg {
+            serial: FX,
+            scan_gen: 1,
+            rel_path: rel.clone(),
+            tier: Tier::Picks,
+            result: Err("from the old drive".into()),
+            colors: Some(slots(0.5)),
+            colors_only,
+        };
+        assert!(!apply_preview(&mut s, stale(false)));
+        assert!(!apply_preview(&mut s, stale(true)));
+        assert!(matches!(s.thumbs.get(&key), Some(ThumbState::Pending)));
+        assert!(s.color_index.is_empty(), "no colors from an old scan");
+        assert!(s.touched.is_empty() && !s.colors_dirty);
+        // The current generation still lands.
+        let mut current = stale(false);
+        current.scan_gen = 2;
+        assert!(apply_preview(&mut s, current));
+        assert!(matches!(s.thumbs.get(&key), Some(ThumbState::Failed)));
+        assert!(s.color_index.contains(FX, &rel));
+    }
+
+    #[test]
+    fn a_hash_result_from_an_older_scan_generation_changes_nothing() {
+        let mut s = State::default();
+        fixture(&mut s);
+        open_storage(&mut s, FX);
+        s.drives[0].scan_gen = 2;
+        begin_hashing(
+            &mut s,
+            FX,
+            vec![vec![raw("A\\x.ARW", MIB), raw("B\\y.ARW", MIB)]],
+        );
+        let mut stale = hash_msg(FX, "A\\x.ARW", 1);
+        stale.scan_gen = 1;
+        assert!(!apply_hash(&mut s, stale));
+        assert_eq!(s.storage[&FX].candidates_pending, 2, "nothing recorded");
+        let mut current = hash_msg(FX, "A\\x.ARW", 1);
+        current.scan_gen = 2;
+        assert!(apply_hash(&mut s, current));
+        assert_eq!(s.storage[&FX].candidates_pending, 1);
+    }
+
+    #[test]
     fn removal_marks_disconnected_keeps_the_tree_and_ignores_late_scan_results() {
         let mut s = State::default();
         fixture(&mut s);
@@ -3136,6 +3787,87 @@ mod tests {
         assert_eq!(s.drives.len(), 1);
         assert_eq!(s.drives[0].status, ScanStatus::Scanning);
         assert_eq!(s.drives[0].drive, d);
+    }
+
+    #[test]
+    fn should_raise_covers_new_and_re_arrivals() {
+        // (seen_before, visible, background, ever_shown) -> raise
+        let cases = [
+            // A visible window is never raised.
+            ((false, true, false, true), false),
+            ((false, true, true, false), false),
+            ((true, true, true, false), false),
+            // A drive new to this session raises a hidden window, however the app started.
+            ((false, false, false, true), true),
+            ((false, false, true, false), true),
+            ((false, false, true, true), true),
+            // A re-arrival raises only a background launch that never showed a window.
+            ((true, false, true, false), true),
+            ((true, false, true, true), false),
+            ((true, false, false, true), false),
+            ((true, false, false, false), false),
+        ];
+        for ((seen, visible, bg, shown), want) in cases {
+            assert_eq!(
+                should_raise(seen, visible, bg, shown),
+                want,
+                "seen {seen} visible {visible} background {bg} shown {shown}"
+            );
+        }
+    }
+
+    #[test]
+    fn arrival_without_an_app_handle_changes_state_and_does_not_panic() {
+        assert!(app_handle().is_none(), "tests never set the app handle");
+        let mut s = State::default();
+        let d = Drive {
+            letter: 'Y',
+            label: "Card".into(),
+            serial: 77,
+            filesystem: "exFAT".into(),
+            total_bytes: 10,
+            free_bytes: 5,
+            removable: true,
+        };
+        assert!(apply_drive(&mut s, DriveEvent::Arrived(d.clone())));
+        assert!(apply_drive(&mut s, DriveEvent::Removed(77)));
+        assert!(apply_drive(&mut s, DriveEvent::Arrived(d)));
+        assert!(app_handle().is_none());
+    }
+
+    #[test]
+    fn shutdown_without_workers_returns_at_once() {
+        let mut s = State::default();
+        let t = Instant::now();
+        shutdown(&mut s);
+        assert!(t.elapsed() < SHUTDOWN_WAIT);
+    }
+
+    #[test]
+    fn shutdown_stops_running_workers_within_the_bound() {
+        let dir = tempfile::tempdir().unwrap();
+        let wake: Waker = std::sync::Arc::new(|| {});
+        let mut s = State::default();
+        let (ptx, _prx) = mpsc::channel::<PreviewMsg>();
+        s.pipeline = Some(Pipeline::start(
+            dir.path().to_path_buf(),
+            4,
+            ptx,
+            wake.clone(),
+        ));
+        let (htx, _hrx) = mpsc::channel::<HashMsg>();
+        s.hasher = Some(Hasher::start(
+            dir.path().to_path_buf(),
+            2,
+            htx,
+            wake.clone(),
+        ));
+        let (dtx, _drx) = mpsc::channel::<DriveEvent>();
+        s.watcher = Some(dv_drives::watch_events(Vec::new(), dtx, wake));
+        let t = Instant::now();
+        shutdown(&mut s);
+        assert!(t.elapsed() < SHUTDOWN_WAIT, "took {:?}", t.elapsed());
+        assert!(s.pipeline.is_none() && s.hasher.is_none() && s.watcher.is_none());
     }
 
     #[test]
@@ -3222,6 +3954,54 @@ mod tests {
             (serial, p.path.clone()),
             p.files.iter().map(|f| f.rel_path.clone()).collect(),
         )
+    }
+
+    #[test]
+    fn set_setting_updates_the_state_and_sends_one_save() {
+        let mut s = State::default();
+        assert_eq!(s.settings, Settings::default());
+        assert!(set_setting(&mut s, SettingChange::KeepInTray(false)));
+        assert!(set_setting(&mut s, SettingChange::CacheCapGb(8)));
+        assert!(!set_setting(&mut s, SettingChange::CacheCapGb(8)));
+        assert!(set_setting(&mut s, SettingChange::Autostart(true)));
+        assert_eq!(
+            s.settings,
+            Settings {
+                autostart: true,
+                keep_in_tray: false,
+                cache_cap_gb: 8
+            }
+        );
+        assert_eq!(
+            s.cache_cmds.last(),
+            Some(&CacheCmd::SaveSettings(s.settings.clone()))
+        );
+        assert_eq!(s.cache_cmds.len(), 3);
+    }
+
+    #[test]
+    fn drain_installs_loaded_settings_unless_the_user_already_changed_one() {
+        let (tx, rx) = mpsc::channel();
+        let mut s = State {
+            settings_rx: Some(rx),
+            view: View::Settings,
+            ..State::default()
+        };
+        let loaded = Settings {
+            autostart: true,
+            keep_in_tray: true,
+            cache_cap_gb: 16,
+        };
+        tx.send(SettingsMsg::Loaded(loaded.clone())).unwrap();
+        assert!(drain(&mut s));
+        assert_eq!(s.settings, loaded);
+        let mut t = State::default();
+        set_setting(&mut t, SettingChange::KeepInTray(false));
+        let (tx, rx) = mpsc::channel();
+        t.settings_rx = Some(rx);
+        tx.send(SettingsMsg::Loaded(loaded)).unwrap();
+        assert!(!drain(&mut t));
+        assert!(!t.settings.keep_in_tray);
     }
 
     #[test]
@@ -4158,6 +4938,7 @@ mod tests {
             View::Starred => "starred",
             View::Colors => "colors",
             View::Storage { .. } => "storage",
+            View::Settings => "settings",
         }
     }
 
@@ -4184,6 +4965,7 @@ mod tests {
     fn hash_msg(serial: u32, rel: &str, h: u8) -> HashMsg {
         HashMsg {
             serial,
+            scan_gen: 0,
             rel_path: PathBuf::from(rel),
             result: Ok([h; 32]),
         }
@@ -4382,6 +5164,7 @@ mod tests {
             &mut s,
             HashMsg {
                 serial: FX,
+                scan_gen: 0,
                 rel_path: PathBuf::from("B\\other.ARW"),
                 result: Err("changed".into()),
             }
@@ -4414,6 +5197,316 @@ mod tests {
             vec![vec![raw("A\\x.ARW", MIB), raw("B\\y.ARW", MIB)]],
         );
         assert!(apply_hash(&mut s, hash_msg(FX, "A\\x.ARW", 1)));
+    }
+
+    fn evicts(s: &State) -> Vec<(u64, Vec<u32>)> {
+        s.cache_cmds
+            .iter()
+            .filter_map(|c| match c {
+                CacheCmd::Evict {
+                    cap_bytes,
+                    connected,
+                } => Some((*cap_bytes, connected.clone())),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn eviction_waits_for_the_drives_rest_tier_and_runs_once_per_scan() {
+        let mut s = State::default();
+        fixture(&mut s);
+        s.startup_evicted = true;
+        let mut tx = Tx::default();
+        s.test_rest_pending = Some(40);
+        s.test_previews_pending = Some((0, 0));
+        assert!(apply(
+            &mut s,
+            FX,
+            ScanMsg::Done(candidate_tree(&["a.ARW", "b.ARW"]))
+        ));
+        poll_cache(&mut s, 1.0, &mut tx);
+        assert!(evicts(&s).is_empty(), "rest tier still queued");
+        s.test_rest_pending = Some(0);
+        s.test_previews_pending = Some((0, 2));
+        poll_cache(&mut s, 2.0, &mut tx);
+        assert!(evicts(&s).is_empty(), "picks still running");
+        s.test_previews_pending = Some((0, 0));
+        assert!(!poll_cache(&mut s, 3.0, &mut tx), "not a visible change");
+        let sent = evicts(&s);
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].0, cap_bytes(4));
+        // The connected drive is spared whole.
+        assert_eq!(sent[0].1, vec![FX]);
+        poll_cache(&mut s, 4.0, &mut tx);
+        assert_eq!(evicts(&s).len(), 1, "once per scan");
+    }
+
+    #[test]
+    fn the_startup_eviction_comes_after_thirty_seconds_and_spares_connected_drives_only() {
+        let mut s = State::default();
+        fixture(&mut s);
+        let mut gone = s.drives[0].clone();
+        gone.drive.serial = 0xBEEF;
+        gone.status = ScanStatus::Disconnected;
+        s.drives.push(gone);
+        let mut tx = Tx::default();
+        poll_cache(&mut s, 10.0, &mut tx);
+        assert!(evicts(&s).is_empty());
+        poll_cache(&mut s, 30.0, &mut tx);
+        assert_eq!(
+            evicts(&s),
+            vec![(cap_bytes(4), vec![FX])],
+            "an unplugged drive is not spared"
+        );
+        poll_cache(&mut s, 60.0, &mut tx);
+        assert_eq!(evicts(&s).len(), 1);
+    }
+
+    #[test]
+    fn usage_per_drive_counts_only_connected_drives() {
+        let mut s = State::default();
+        fixture(&mut s);
+        let (utx, urx) = mpsc::channel();
+        s.usage_rx = Some(urx);
+        open_settings(&mut s);
+        utx.send(CacheMsg::Usage {
+            bytes: 5_500_000_000,
+            by_drive: vec![(FX, 5_000_000_000), (0xBEEF, 500_000_000)],
+        })
+        .unwrap();
+        assert!(drain(&mut s));
+        assert_eq!(connected_cache_bytes(&s), 5_000_000_000);
+    }
+
+    #[test]
+    fn leaving_the_settings_screen_disarms_clear_cache() {
+        let mut s = State::default();
+        fixture(&mut s);
+        s.startup_evicted = true;
+        open_settings(&mut s);
+        press_clear(&mut s, Instant::now());
+        let mut tx = Tx::default();
+        poll_cache(&mut s, 1.0, &mut tx);
+        assert!(s.clear_armed(), "still on Settings");
+        go_library(&mut s);
+        assert!(!poll_cache(&mut s, 2.0, &mut tx), "nothing visible changed");
+        assert!(!s.clear_armed());
+    }
+
+    #[test]
+    fn a_settings_reply_redraws_only_the_settings_screen() {
+        let mut s = State::default();
+        fixture(&mut s);
+        let (stx, srx) = mpsc::channel();
+        s.settings_rx = Some(srx);
+        let other = Settings {
+            cache_cap_gb: 8,
+            ..Settings::default()
+        };
+        stx.send(SettingsMsg::Loaded(other.clone())).unwrap();
+        assert!(!drain(&mut s), "the Library does not show settings");
+        assert_eq!(s.settings, other);
+        assert!(s.settings_loaded());
+    }
+
+    static WRITES: std::sync::Mutex<Vec<bool>> = std::sync::Mutex::new(Vec::new());
+
+    fn counting_writer(on: bool) -> std::io::Result<()> {
+        WRITES.lock().unwrap().push(on);
+        Ok(())
+    }
+
+    #[test]
+    fn autostart_without_a_writer_changes_the_setting_only() {
+        let mut s = State::default();
+        assert!(s.autostart_writer.is_none());
+        assert!(set_setting(&mut s, SettingChange::Autostart(true)));
+        assert!(s.settings.autostart);
+        assert_eq!(
+            s.cache_cmds.last(),
+            Some(&CacheCmd::SaveSettings(s.settings.clone()))
+        );
+        assert!(
+            s.autostart_tx.is_none(),
+            "no registry thread, no registry call"
+        );
+    }
+
+    #[test]
+    fn autostart_with_a_writer_calls_it_once_with_the_new_value() {
+        let mut s = State {
+            autostart_writer: Some(counting_writer),
+            ..State::default()
+        };
+        assert!(set_setting(&mut s, SettingChange::Autostart(true)));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while WRITES.lock().unwrap().is_empty() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(*WRITES.lock().unwrap(), vec![true]);
+        // Setting the same value again is no change and no write.
+        assert!(!set_setting(&mut s, SettingChange::Autostart(true)));
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(*WRITES.lock().unwrap(), vec![true]);
+    }
+
+    #[test]
+    fn a_cache_dir_override_must_be_absolute_and_off_the_viewed_drives() {
+        assert_eq!(
+            override_problem(Path::new("cache"), &['F']),
+            Some("not an absolute path")
+        );
+        assert_eq!(
+            override_problem(Path::new(r"f:\dv-cache"), &['F']),
+            Some("it is on a drive DriveViewer views")
+        );
+        assert_eq!(override_problem(Path::new(r"C:\Temp\dv"), &['F']), None);
+    }
+
+    /// Thumbs of an unplugged drive (serial 5), 100 bytes each.
+    fn seed_unplugged_thumbs(dir: &Path, n: usize) {
+        let mut c = Cache::open(dir).unwrap();
+        let t = std::time::UNIX_EPOCH + Duration::from_secs(5);
+        for i in 0..n {
+            let rel = PathBuf::from(format!("g{i}.jpg"));
+            let key = dv_cache::FileKey {
+                serial: 5,
+                rel_path: &rel,
+                size: 1,
+                modified: t,
+            };
+            let thumb = dv_preview::Thumb {
+                width: 1,
+                height: 1,
+                jpeg: vec![0u8; 100],
+            };
+            c.store(&key, &thumb).unwrap();
+        }
+    }
+
+    #[test]
+    fn shutdown_saves_a_star_set_just_before_it_while_an_eviction_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        seed_unplugged_thumbs(dir.path(), 200);
+        // 200 files at 50 ms each: 10 s of eviction unless shutdown interrupts it.
+        let mut s = State {
+            cache_ops: Some(CacheOps::start_slow(
+                dir.path().to_path_buf(),
+                Replies {
+                    stars: mpsc::channel().0,
+                    colors: mpsc::channel().0,
+                    settings: mpsc::channel().0,
+                    cache: mpsc::channel().0,
+                },
+                std::sync::Arc::new(|| {}),
+                Duration::from_millis(50),
+            )),
+            ..State::default()
+        };
+        send_cache(
+            &mut s,
+            CacheCmd::Evict {
+                cap_bytes: 0,
+                connected: vec![],
+            },
+        );
+        std::thread::sleep(Duration::from_millis(300));
+        // What a star toggle sends.
+        send_cache(
+            &mut s,
+            CacheCmd::SetStar {
+                serial: 5,
+                rel_path: PathBuf::from(r"Trip\g1.jpg"),
+                on: true,
+            },
+        );
+        let t = Instant::now();
+        shutdown(&mut s);
+        let took = t.elapsed();
+        assert!(took < FLUSH_WAIT + SHUTDOWN_WAIT, "took {took:?}");
+        assert!(
+            took < Duration::from_secs(2),
+            "the eviction stopped: {took:?}"
+        );
+        let json = std::fs::read_to_string(dir.path().join("stars.json")).unwrap();
+        assert!(json.contains(r"Trip\\g1.jpg"), "{json}");
+        let c = Cache::open(dir.path()).unwrap();
+        assert_eq!(c.stars_for(5).unwrap(), vec![PathBuf::from(r"Trip\g1.jpg")]);
+        assert!(c.thumbs_bytes() > 0, "the eviction did not run to the end");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn shutdown_kills_registered_decoder_children() {
+        let child = std::process::Command::new("ping")
+            .args(["-n", "30", "127.0.0.1"])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let child = dv_preview::video::RegisteredChild::register(
+            child,
+            Path::new(r"Q:\dv-shutdown-test\clip.mp4"),
+        );
+        assert!(matches!(child.try_wait(), Ok(None)));
+        let t = Instant::now();
+        shutdown(&mut State::default());
+        assert!(t.elapsed() < SHUTDOWN_WAIT);
+        assert!(
+            matches!(child.try_wait(), Ok(Some(_))),
+            "the child is gone after shutdown"
+        );
+        assert!(child.was_killed());
+    }
+
+    #[test]
+    fn shown_tiles_are_touched_in_batches_and_usage_replies_redraw_only_settings() {
+        let mut s = State::default();
+        fixture(&mut s);
+        s.startup_evicted = true;
+        let rel = PathBuf::from("Client Work\\2026.10.24 Dance Night\\RAW\\DSC01.ARW");
+        s.thumbs.insert((FX, rel.clone()), ThumbState::Pending);
+        let mut m = msg("x", Tier::Demand, Ok(None));
+        m.rel_path = rel.clone();
+        m.serial = FX;
+        m.result = Ok(Some(crate::previews::Tile {
+            width: 1,
+            height: 1,
+            rgba: vec![0; 4],
+        }));
+        apply_preview(&mut s, m);
+        let mut tx = Tx::default();
+        poll_cache(&mut s, 100.0, &mut tx);
+        let touches = |s: &State| {
+            s.cache_cmds
+                .iter()
+                .filter(|c| matches!(c, CacheCmd::Touch(_)))
+                .count()
+        };
+        assert_eq!(touches(&s), 0, "a small batch waits");
+        poll_cache(&mut s, 100.0 + TOUCH_SECS, &mut tx);
+        assert_eq!(
+            s.cache_cmds.last(),
+            Some(&CacheCmd::Touch(vec![(FX, rel.clone())]))
+        );
+        assert!(s.touched.is_empty());
+
+        let (utx, urx) = mpsc::channel();
+        s.usage_rx = Some(urx);
+        let usage = |bytes| CacheMsg::Usage {
+            bytes,
+            by_drive: vec![(FX, bytes)],
+        };
+        utx.send(usage(5)).unwrap();
+        assert!(!drain(&mut s), "the Library does not show the size");
+        assert_eq!(s.cache_bytes, Some(5));
+        open_settings(&mut s);
+        utx.send(usage(9)).unwrap();
+        assert!(drain(&mut s));
+        utx.send(usage(9)).unwrap();
+        assert!(!drain(&mut s), "the same size is no change");
     }
 
     #[test]

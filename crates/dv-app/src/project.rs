@@ -27,6 +27,8 @@ pub enum View {
     Storage {
         serial: u32,
     },
+    /// The Settings screen: start with Windows, keep in tray, the thumbnail cache.
+    Settings,
 }
 
 /// One folder of a project (or the files at its root), in display order.

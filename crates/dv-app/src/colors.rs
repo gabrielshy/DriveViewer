@@ -426,7 +426,7 @@ fn spawn_palette_with(
             reply.send(centers);
         });
     if let Err(e) = spawned {
-        eprintln!("dv: could not start the palette thread: {e}");
+        crate::logging::log(format!("dv: could not start the palette thread: {e}"));
     }
 }
 

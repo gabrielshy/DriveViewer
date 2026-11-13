@@ -14,6 +14,9 @@ use rusqlite::{Connection, OptionalExtension, params};
 pub enum CacheError {
     Io(std::io::Error),
     Db(rusqlite::Error),
+    /// A delete was asked for outside the cache's own thumbs directory (or through a link);
+    /// nothing was touched.
+    Refused(String),
 }
 
 impl fmt::Display for CacheError {
@@ -21,6 +24,7 @@ impl fmt::Display for CacheError {
         match self {
             CacheError::Io(e) => write!(f, "cache io: {e}"),
             CacheError::Db(e) => write!(f, "cache db: {e}"),
+            CacheError::Refused(why) => write!(f, "cache delete refused: {why}"),
         }
     }
 }
@@ -66,6 +70,7 @@ CREATE TABLE IF NOT EXISTS files (
     height         INTEGER,
     reason         TEXT,
     updated_ns     INTEGER NOT NULL,
+    last_used      INTEGER,
     PRIMARY KEY (drive_serial, rel_path)
 );
 CREATE TABLE IF NOT EXISTS stars (
@@ -94,6 +99,10 @@ CREATE TABLE IF NOT EXISTS colors (
     b              REAL    NOT NULL,
     weight         REAL    NOT NULL,
     PRIMARY KEY (drive_serial, rel_key, slot)
+);
+CREATE TABLE IF NOT EXISTS settings (
+    key            TEXT PRIMARY KEY,
+    value          TEXT
 );
 ";
 
@@ -145,6 +154,124 @@ fn migrate(dir: &Path, db: &Connection) -> Result<(), CacheError> {
     result
 }
 
+fn has_last_used(db: &Connection) -> Result<bool, CacheError> {
+    Ok(db.query_row(
+        "SELECT EXISTS (SELECT 1 FROM pragma_table_info('files') WHERE name = 'last_used')",
+        [],
+        |r| r.get(0),
+    )?)
+}
+
+/// Adds `files.last_used` to an index made before it existed, keeping every row (no
+/// `SCHEMA_VERSION` bump, which would empty the cache). Under a write lock with a second check,
+/// so connections opening at the same moment add it once.
+fn add_last_used(db: &Connection) -> Result<(), CacheError> {
+    if has_last_used(db)? {
+        return Ok(());
+    }
+    db.execute_batch("BEGIN IMMEDIATE")?;
+    let result = (|| -> Result<(), CacheError> {
+        if !has_last_used(db)? {
+            db.execute_batch("ALTER TABLE files ADD COLUMN last_used INTEGER")?;
+        }
+        Ok(())
+    })();
+    match result {
+        Ok(()) => db.execute_batch("COMMIT")?,
+        Err(_) => {
+            let _ = db.execute_batch("ROLLBACK");
+        }
+    }
+    result
+}
+
+/// What an eviction or a clear did.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct EvictReport {
+    /// Bytes of thumbnail files before and after.
+    pub before: u64,
+    pub after: u64,
+    /// Thumbnail files deleted.
+    pub removed: usize,
+    /// The `stop` callback ended the work early.
+    pub stopped: bool,
+}
+
+/// Thumbnails deleted (and their rows) per transaction.
+const EVICT_BATCH: usize = 500;
+
+/// Windows `FILE_ATTRIBUTE_REPARSE_POINT`: symlinks, junctions and other links.
+#[cfg(windows)]
+fn is_link(m: &fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    m.file_type().is_symlink() || m.file_attributes() & 0x400 != 0
+}
+
+#[cfg(not(windows))]
+fn is_link(m: &fs::Metadata) -> bool {
+    m.file_type().is_symlink()
+}
+
+/// Every regular file under `dir` (a thumbs directory: per-drive folders of thumbnails), keyed
+/// by its path relative to `dir`, with its size. Links of any kind are skipped, never followed,
+/// and it goes at most two levels down.
+fn thumb_files(dir: &Path) -> std::collections::HashMap<PathBuf, u64> {
+    fn walk(
+        root: &Path,
+        rel: &Path,
+        depth: u32,
+        out: &mut std::collections::HashMap<PathBuf, u64>,
+    ) {
+        let Ok(rd) = fs::read_dir(root.join(rel)) else {
+            return;
+        };
+        for e in rd.flatten() {
+            // `DirEntry::metadata` does not traverse links on Windows; `symlink_metadata` is
+            // the portable spelling of the same.
+            let Ok(m) = fs::symlink_metadata(e.path()) else {
+                continue;
+            };
+            if is_link(&m) {
+                continue;
+            }
+            let child = rel.join(e.file_name());
+            if m.is_dir() {
+                if depth < 2 {
+                    walk(root, &child, depth + 1, out);
+                }
+            } else if m.is_file() {
+                out.insert(child, m.len());
+            }
+        }
+    }
+    let mut out = std::collections::HashMap::new();
+    walk(dir, Path::new(""), 1, &mut out);
+    out
+}
+
+/// The drive serial of a thumbnail from its path relative to the thumbs directory
+/// (`{serial:08X}\{hash}.jpg`); `None` for a file outside a per-drive folder.
+fn folder_serial(rel: &Path) -> Option<u32> {
+    let mut parts = rel.components();
+    let first = parts.next()?.as_os_str().to_str()?;
+    parts.next()?;
+    (first.len() == 8)
+        .then(|| u32::from_str_radix(first, 16).ok())
+        .flatten()
+}
+
+/// Deletes `path` when it is still a regular file (not a link). True when it is gone.
+fn delete_thumb(path: &Path) -> bool {
+    match fs::symlink_metadata(path) {
+        Ok(m) if m.is_file() && !is_link(&m) => match fs::remove_file(path) {
+            Ok(()) => true,
+            Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+        },
+        Ok(_) => false,
+        Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+    }
+}
+
 fn ns(t: SystemTime) -> i64 {
     t.duration_since(UNIX_EPOCH)
         .map(|d| d.as_nanos() as i64)
@@ -170,10 +297,314 @@ impl Cache {
         db.pragma_update(None, "synchronous", "NORMAL")?;
         migrate(dir, &db)?;
         db.execute_batch(SCHEMA)?;
+        add_last_used(&db)?;
         Ok(Cache {
             dir: dir.to_path_buf(),
             db,
         })
+    }
+
+    /// `open`, retried for up to `within` while another connection holds the database
+    /// ("database is locked" / busy): a first open on a fresh directory switches to WAL and
+    /// migrates, and a concurrent open can fail even with the busy timeout. Any other error is
+    /// returned at once.
+    pub fn open_retrying(dir: &Path, within: std::time::Duration) -> Result<Cache, CacheError> {
+        let deadline = std::time::Instant::now() + within;
+        loop {
+            match Cache::open(dir) {
+                Err(CacheError::Db(rusqlite::Error::SqliteFailure(e, _)))
+                    if matches!(
+                        e.code,
+                        rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked
+                    ) && std::time::Instant::now() < deadline =>
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+                other => return other,
+            }
+        }
+    }
+
+    /// A stored setting, `None` when never set.
+    pub fn setting_get(&self, key: &str) -> Option<String> {
+        self.db
+            .query_row(
+                "SELECT value FROM settings WHERE key = ?1",
+                params![key],
+                |r| r.get::<_, Option<String>>(0),
+            )
+            .optional()
+            .ok()
+            .flatten()
+            .flatten()
+    }
+
+    pub fn setting_set(&mut self, key: &str, value: &str) -> Result<(), CacheError> {
+        self.db.execute(
+            "INSERT INTO settings (key, value) VALUES (?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![key, value],
+        )?;
+        Ok(())
+    }
+
+    /// Total size in bytes of every file under the thumbs directory.
+    pub fn thumbs_bytes(&self) -> u64 {
+        fn walk(dir: &Path) -> u64 {
+            let Ok(rd) = fs::read_dir(dir) else { return 0 };
+            rd.flatten()
+                .map(|e| match e.metadata() {
+                    Ok(m) if m.is_dir() => walk(&e.path()),
+                    Ok(m) => m.len(),
+                    Err(_) => 0,
+                })
+                .sum()
+        }
+        walk(&self.dir.join("thumbs"))
+    }
+
+    /// Bytes of thumbnail files per drive serial (the per-drive folders under the thumbs
+    /// directory, links skipped), sorted by serial. Files outside a drive folder are not counted.
+    pub fn thumbs_bytes_by_drive(&self) -> Vec<(u32, u64)> {
+        let mut by: std::collections::BTreeMap<u32, u64> = std::collections::BTreeMap::new();
+        for (rel, size) in thumb_files(&self.dir.join("thumbs")) {
+            if let Some(serial) = folder_serial(&rel) {
+                *by.entry(serial).or_insert(0) += size;
+            }
+        }
+        by.into_iter().collect()
+    }
+
+    /// The directory the cache was opened with.
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    /// The cache's own thumbs directory: the only place `evict_to` and `clear_thumbs` delete.
+    pub fn thumbs_dir(&self) -> PathBuf {
+        self.dir.join("thumbs")
+    }
+
+    /// `thumbs` canonicalized, when it is a real directory (no link or junction) strictly
+    /// inside the directory this cache was opened with; otherwise `Refused`.
+    fn checked_thumbs(&self, thumbs: &Path) -> Result<PathBuf, CacheError> {
+        let refuse = |why: &str| Err(CacheError::Refused(format!("{why}: {}", thumbs.display())));
+        let meta = match fs::symlink_metadata(thumbs) {
+            Ok(m) => m,
+            Err(_) => return refuse("not found"),
+        };
+        if is_link(&meta) {
+            return refuse("a link");
+        }
+        if !meta.is_dir() {
+            return refuse("not a directory");
+        }
+        let root = fs::canonicalize(&self.dir)?;
+        let canon = fs::canonicalize(thumbs)?;
+        if canon == root || !canon.starts_with(&root) {
+            return refuse("outside the cache directory");
+        }
+        Ok(canon)
+    }
+
+    /// Marks thumbnails as used now (shown on screen), for the least-recently-used order of
+    /// `evict_to`. One transaction for the whole batch.
+    pub fn touch(&mut self, keys: &[(u32, PathBuf)]) -> Result<(), CacheError> {
+        if keys.is_empty() {
+            return Ok(());
+        }
+        let now = ns(SystemTime::now());
+        let tx = self.db.transaction()?;
+        {
+            let mut stmt = tx.prepare_cached(
+                "UPDATE files SET last_used = ?3 WHERE drive_serial = ?1 AND rel_path = ?2",
+            )?;
+            for (serial, rel) in keys {
+                stmt.execute(params![*serial as i64, path_key(rel), now])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// When the thumbnails under `thumbs` take more than `cap` bytes, deletes thumbnail files
+    /// of drives that are not `connected` (by serial) until all thumbnails take at most 90
+    /// percent of `cap`, least recently used first, then stops, even when still over: a
+    /// connected drive's thumbnails are never evicted, so the cap cannot make a connected
+    /// drive's previews be made again and again. Files without a row go first, starred files
+    /// last. Each batch's files are deleted first, then their `files` rows in one short
+    /// transaction (a row without a file is a lookup miss). Colors, stars, hashes and settings
+    /// are kept. `stop` is asked before each file; true ends the work at once.
+    ///
+    /// `thumbs` must be this cache's thumbs directory or another real directory inside the
+    /// cache directory: anything else (outside, or a link or junction) is `Refused` before any
+    /// delete. Only regular files enumerated from it are deleted; links are never followed.
+    pub fn evict_to(
+        &mut self,
+        thumbs: &Path,
+        cap: u64,
+        connected: &std::collections::HashSet<u32>,
+        stop: &mut dyn FnMut() -> bool,
+    ) -> Result<EvictReport, CacheError> {
+        let root = self.checked_thumbs(thumbs)?;
+        let mut files = thumb_files(&root);
+        let before: u64 = files.values().sum();
+        let mut report = EvictReport {
+            before,
+            after: before,
+            ..EvictReport::default()
+        };
+        if before <= cap {
+            return Ok(report);
+        }
+        // A connected drive's files are counted in the total but never candidates.
+        files.retain(|rel, _| folder_serial(rel).is_none_or(|s| !connected.contains(&s)));
+        let target = (cap as u128 * 9 / 10) as u64;
+
+        let starred: std::collections::HashSet<(u32, String)> = {
+            let mut stmt = self.db.prepare("SELECT drive_serial, rel_key FROM stars")?;
+            let rows = stmt.query_map([], |r| Ok((r.get::<_, i64>(0)? as u32, r.get(1)?)))?;
+            rows.collect::<Result<_, _>>()?
+        };
+        // (relative thumb path, the row's (serial, key) when there is one)
+        let mut first: Vec<(PathBuf, Option<(u32, String)>)> = Vec::new();
+        let mut last: Vec<(PathBuf, Option<(u32, String)>)> = Vec::new();
+        let mut with_row: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
+        {
+            let mut stmt = self.db.prepare(
+                "SELECT drive_serial, rel_path FROM files WHERE state = 'ok'
+                 ORDER BY COALESCE(last_used, updated_ns) ASC, rowid ASC",
+            )?;
+            let rows = stmt.query_map([], |r| {
+                Ok((r.get::<_, i64>(0)? as u32, r.get::<_, String>(1)?))
+            })?;
+            for row in rows {
+                let (serial, key) = row?;
+                let hash = blake3::hash(path_key(Path::new(&key)).as_bytes()).to_hex();
+                let rel = PathBuf::from(format!("{serial:08X}")).join(format!("{hash}.jpg"));
+                if !files.contains_key(&rel) {
+                    continue;
+                }
+                with_row.insert(rel.clone());
+                if starred.contains(&(serial, key.clone())) {
+                    last.push((rel, Some((serial, key))));
+                } else {
+                    first.push((rel, Some((serial, key))));
+                }
+            }
+        }
+        // Thumbnails no row points at: nothing will ever find them. A `.tmp-*` file is a
+        // worker's write in progress and is left alone.
+        let mut orphans: Vec<(PathBuf, Option<(u32, String)>)> = files
+            .keys()
+            .filter(|rel| !with_row.contains(*rel))
+            .filter(|rel| {
+                rel.extension()
+                    .is_some_and(|e| e.eq_ignore_ascii_case("jpg"))
+            })
+            .map(|rel| (rel.clone(), None))
+            .collect();
+        orphans.sort();
+        let order: Vec<(PathBuf, Option<(u32, String)>)> =
+            orphans.into_iter().chain(first).chain(last).collect();
+
+        let mut total = before;
+        'batches: for batch in order.chunks(EVICT_BATCH) {
+            if total <= target {
+                break;
+            }
+            // Files first, outside any transaction; then the batch's rows in one short one.
+            let mut gone: Vec<(u32, String)> = Vec::new();
+            for (rel, row) in batch {
+                if total <= target {
+                    break;
+                }
+                if stop() {
+                    report.stopped = true;
+                    self.delete_rows(&gone)?;
+                    break 'batches;
+                }
+                let Some(&size) = files.get(rel) else {
+                    continue;
+                };
+                if !delete_thumb(&root.join(rel)) {
+                    continue;
+                }
+                total = total.saturating_sub(size);
+                report.removed += 1;
+                if let Some(row) = row {
+                    gone.push(row.clone());
+                }
+            }
+            self.delete_rows(&gone)?;
+        }
+        report.after = total;
+        Ok(report)
+    }
+
+    /// Deletes these `files` rows (`(serial, path_key)`) in one transaction.
+    fn delete_rows(&mut self, rows: &[(u32, String)]) -> Result<(), CacheError> {
+        if rows.is_empty() {
+            return Ok(());
+        }
+        let tx = self.db.transaction()?;
+        {
+            let mut del =
+                tx.prepare_cached("DELETE FROM files WHERE drive_serial = ?1 AND rel_path = ?2")?;
+            for (serial, key) in rows {
+                del.execute(params![*serial as i64, key])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Deletes every thumbnail file under `thumbs` and every `files` and `colors` row; stars,
+    /// hashes and settings are kept. The same checks as `evict_to`: `thumbs` must be a real
+    /// directory inside the cache directory, and only regular files enumerated from it go.
+    /// The rows go, and the file list is taken, in one short transaction; the files are then
+    /// deleted outside any transaction, so other connections can write meanwhile. `stop` is
+    /// asked before each file; true ends the work at once (the files left are orphans, which
+    /// a later eviction removes).
+    pub fn clear_thumbs(
+        &mut self,
+        thumbs: &Path,
+        stop: &mut dyn FnMut() -> bool,
+    ) -> Result<EvictReport, CacheError> {
+        let root = self.checked_thumbs(thumbs)?;
+        let tx = self.db.transaction()?;
+        tx.execute("DELETE FROM files", [])?;
+        tx.execute("DELETE FROM colors", [])?;
+        let files = thumb_files(&root);
+        tx.commit()?;
+        let before: u64 = files.values().sum();
+        let mut report = EvictReport {
+            before,
+            after: before,
+            ..EvictReport::default()
+        };
+        let mut dirs: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
+        for (rel, size) in &files {
+            if stop() {
+                report.stopped = true;
+                break;
+            }
+            if delete_thumb(&root.join(rel)) {
+                report.after = report.after.saturating_sub(*size);
+                report.removed += 1;
+            }
+            if let Some(parent) = rel.parent().filter(|p| !p.as_os_str().is_empty()) {
+                dirs.insert(parent.to_path_buf());
+            }
+        }
+        // Empty per-drive folders go too (`remove_dir` only removes an empty directory).
+        for d in dirs {
+            let path = root.join(d);
+            if fs::symlink_metadata(&path).is_ok_and(|m| m.is_dir() && !is_link(&m)) {
+                let _ = fs::remove_dir(&path);
+            }
+        }
+        Ok(report)
     }
 
     pub fn thumb_path(&self, serial: u32, rel_path: &Path) -> PathBuf {
@@ -219,11 +650,12 @@ impl Cache {
         fs::write(&tmp, &thumb.jpeg)?;
         fs::rename(&tmp, &path)?;
         self.db.execute(
-            "INSERT INTO files (drive_serial, rel_path, size, modified_ns, state, width, height, reason, updated_ns)
-             VALUES (?1, ?2, ?3, ?4, 'ok', ?5, ?6, NULL, ?7)
+            "INSERT INTO files (drive_serial, rel_path, size, modified_ns, state, width, height, reason, updated_ns, last_used)
+             VALUES (?1, ?2, ?3, ?4, 'ok', ?5, ?6, NULL, ?7, ?7)
              ON CONFLICT(drive_serial, rel_path) DO UPDATE SET
                size = excluded.size, modified_ns = excluded.modified_ns, state = 'ok',
-               width = excluded.width, height = excluded.height, reason = NULL, updated_ns = excluded.updated_ns",
+               width = excluded.width, height = excluded.height, reason = NULL, updated_ns = excluded.updated_ns,
+               last_used = excluded.last_used",
             params![key.serial as i64, path_key(key.rel_path), key.size as i64, ns(key.modified), thumb.width, thumb.height, ns(SystemTime::now())],
         )?;
         Ok(path)
@@ -531,6 +963,7 @@ fn slot_row_at(r: &rusqlite::Row<'_>, at: usize) -> rusqlite::Result<(usize, Col
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashSet;
     use std::time::Duration;
 
     fn thumb() -> Thumb {
@@ -548,6 +981,47 @@ mod tests {
             size,
             modified: UNIX_EPOCH + Duration::from_secs(secs),
         }
+    }
+
+    #[test]
+    fn settings_round_trip_and_overwrite() {
+        let dir = tempfile::tempdir().unwrap();
+        {
+            let mut cache = Cache::open(dir.path()).unwrap();
+            assert_eq!(cache.setting_get("autostart"), None);
+            cache.setting_set("autostart", "true").unwrap();
+            cache.setting_set("cache_cap_gb", "8").unwrap();
+            cache.setting_set("autostart", "false").unwrap();
+        }
+        let cache = Cache::open(dir.path()).unwrap();
+        assert_eq!(cache.setting_get("autostart").as_deref(), Some("false"));
+        assert_eq!(cache.setting_get("cache_cap_gb").as_deref(), Some("8"));
+    }
+
+    #[test]
+    fn thumbs_bytes_sums_nested_files_and_all_stars_lists_every_drive() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cache = Cache::open(dir.path()).unwrap();
+        assert_eq!(cache.thumbs_bytes(), 0);
+        fs::create_dir_all(dir.path().join("thumbs").join("0000000A")).unwrap();
+        fs::write(dir.path().join("thumbs").join("a.jpg"), [0u8; 10]).unwrap();
+        fs::write(
+            dir.path().join("thumbs").join("0000000A").join("b.jpg"),
+            [0u8; 5],
+        )
+        .unwrap();
+        assert_eq!(cache.thumbs_bytes(), 15);
+        cache.set_star(2, Path::new(r"B\x.jpg"), true).unwrap();
+        cache.set_star(1, Path::new(r"A\Y.jpg"), true).unwrap();
+        let mut stars = cache.all_stars().unwrap();
+        stars.sort();
+        assert_eq!(
+            stars,
+            vec![
+                (1, PathBuf::from(r"A\Y.jpg")),
+                (2, PathBuf::from(r"B\x.jpg"))
+            ]
+        );
     }
 
     #[test]
@@ -828,6 +1302,369 @@ mod tests {
         drop(cache);
         let cache = Cache::open(dir.path()).unwrap();
         assert_eq!(cache.colors_lookup(7, p, 11, t).unwrap(), Some(slots(0.3)));
+    }
+
+    /// Stores ten 100-byte thumbs `f0.jpg`..`f9.jpg` on drive 7 with `last_used` = index, so
+    /// `f0` is the least recently used.
+    fn ten_thumbs(cache: &mut Cache) -> Vec<PathBuf> {
+        thumbs_on(cache, 7, 10, 0)
+    }
+
+    /// Stores `n` 100-byte thumbs `f0.jpg`.. on drive `serial` with `last_used` = `used` plus
+    /// the index.
+    fn thumbs_on(cache: &mut Cache, serial: u32, n: usize, used: i64) -> Vec<PathBuf> {
+        let t = UNIX_EPOCH + Duration::from_secs(5);
+        (0..n)
+            .map(|i| {
+                let rel = PathBuf::from(format!("Trip\\f{i}.jpg"));
+                let thumb = Thumb {
+                    width: 4,
+                    height: 3,
+                    jpeg: vec![7u8; 100],
+                };
+                let key = FileKey {
+                    serial,
+                    rel_path: &rel,
+                    size: 1,
+                    modified: t,
+                };
+                cache.store(&key, &thumb).unwrap();
+                cache
+                    .db
+                    .execute(
+                        "UPDATE files SET last_used = ?1 WHERE drive_serial = ?2 AND rel_path = ?3",
+                        params![used + i as i64, serial as i64, path_key(&rel)],
+                    )
+                    .unwrap();
+                rel
+            })
+            .collect()
+    }
+
+    fn hit(cache: &Cache, rel: &Path) -> bool {
+        hit_on(cache, 7, rel)
+    }
+
+    fn hit_on(cache: &Cache, serial: u32, rel: &Path) -> bool {
+        matches!(
+            cache
+                .lookup(&FileKey {
+                    serial,
+                    rel_path: rel,
+                    size: 1,
+                    modified: UNIX_EPOCH + Duration::from_secs(5),
+                })
+                .unwrap(),
+            Lookup::Hit(_)
+        )
+    }
+
+    fn none() -> HashSet<u32> {
+        HashSet::new()
+    }
+
+    fn go() -> impl FnMut() -> bool {
+        || false
+    }
+
+    #[test]
+    fn evict_never_touches_a_connected_drive_and_takes_unplugged_ones_by_lru() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cache = Cache::open(dir.path()).unwrap();
+        // Drive 1 (connected) is the oldest of all; drives 2 and 3 are unplugged.
+        let a = thumbs_on(&mut cache, 1, 10, 0);
+        let b = thumbs_on(&mut cache, 2, 5, 100);
+        let c = thumbs_on(&mut cache, 3, 5, 50);
+        let thumbs = cache.thumbs_dir();
+        let connected: HashSet<u32> = [1].into_iter().collect();
+        assert_eq!(
+            cache.thumbs_bytes_by_drive(),
+            vec![(1, 1000), (2, 500), (3, 500)]
+        );
+        // Cap 1,500 of 2,000: target 1,350, so 7 unplugged thumbs go, drive 3's (older) first.
+        let r = cache
+            .evict_to(&thumbs, 1_500, &connected, &mut go())
+            .unwrap();
+        assert_eq!((r.before, r.after, r.removed), (2_000, 1_300, 7));
+        assert!(a.iter().all(|p| hit_on(&cache, 1, p)));
+        assert!(c.iter().all(|p| !hit_on(&cache, 3, p)));
+        let kept: Vec<usize> = (0..5).filter(|&i| hit_on(&cache, 2, &b[i])).collect();
+        assert_eq!(kept, vec![2, 3, 4]);
+        // The connected drive alone is over the cap: every unplugged thumb goes, then it stops.
+        let r = cache.evict_to(&thumbs, 500, &connected, &mut go()).unwrap();
+        assert_eq!((r.before, r.after, r.removed), (1_300, 1_000, 3));
+        assert!(a.iter().all(|p| hit_on(&cache, 1, p)));
+        // Run again: nothing is left to take, so nothing happens (no churn).
+        let r = cache.evict_to(&thumbs, 500, &connected, &mut go()).unwrap();
+        assert_eq!((r.before, r.after, r.removed), (1_000, 1_000, 0));
+        assert_eq!(cache.count(1).unwrap(), (10, 0));
+    }
+
+    #[test]
+    fn evict_stops_when_asked_and_keeps_rows_of_the_files_left() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cache = Cache::open(dir.path()).unwrap();
+        let rels = ten_thumbs(&mut cache);
+        let thumbs = cache.thumbs_dir();
+        let mut asked = 0;
+        let mut stop = || {
+            asked += 1;
+            asked > 3
+        };
+        let r = cache.evict_to(&thumbs, 0, &none(), &mut stop).unwrap();
+        assert!(r.stopped);
+        assert_eq!((r.removed, r.after), (3, 700));
+        assert_eq!(
+            cache.count(7).unwrap(),
+            (7, 0),
+            "the deleted files' rows went"
+        );
+        assert!(!hit(&cache, &rels[2]) && hit(&cache, &rels[3]));
+    }
+
+    #[test]
+    fn clear_lets_another_connection_write_while_files_are_deleted() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cache = Cache::open(dir.path()).unwrap();
+        ten_thumbs(&mut cache);
+        let thumbs = cache.thumbs_dir();
+        let other_dir = dir.path().to_path_buf();
+        let mut wrote = None;
+        let mut stop = || {
+            if wrote.is_none() {
+                // The rows are already gone and committed: a second connection's write does
+                // not wait on a lock (it would fail after the busy timeout if it did).
+                let started = std::time::Instant::now();
+                let mut other = Cache::open(&other_dir).unwrap();
+                let rel = PathBuf::from("new.jpg");
+                let key = FileKey {
+                    serial: 9,
+                    rel_path: &rel,
+                    size: 1,
+                    modified: UNIX_EPOCH + Duration::from_secs(5),
+                };
+                let thumb = Thumb {
+                    width: 1,
+                    height: 1,
+                    jpeg: vec![1u8; 10],
+                };
+                other.store(&key, &thumb).unwrap();
+                wrote = Some(started.elapsed());
+            }
+            false
+        };
+        let r = cache.clear_thumbs(&thumbs, &mut stop).unwrap();
+        assert_eq!((r.before, r.after, r.removed), (1_000, 0, 10));
+        assert!(wrote.unwrap() < Duration::from_secs(2), "took {wrote:?}");
+        assert_eq!(cache.count(9).unwrap(), (1, 0));
+        assert!(hit_on(&cache, 9, Path::new("new.jpg")));
+        assert_eq!(cache.count(7).unwrap(), (0, 0));
+    }
+
+    #[test]
+    fn evict_removes_least_recently_used_first_down_to_90_percent_with_their_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cache = Cache::open(dir.path()).unwrap();
+        let rels = ten_thumbs(&mut cache);
+        let thumbs = cache.thumbs_dir();
+        // Under the cap: nothing goes.
+        let r = cache.evict_to(&thumbs, 1_000, &none(), &mut go()).unwrap();
+        assert_eq!((r.before, r.after, r.removed), (1_000, 1_000, 0));
+        // f3 used most recently of all: it moves to the back.
+        cache.touch(&[(7, rels[3].clone())]).unwrap();
+        // Cap 500: down to at most 450, so six of ten go (400 bytes left).
+        let r = cache.evict_to(&thumbs, 500, &none(), &mut go()).unwrap();
+        assert_eq!((r.before, r.after, r.removed), (1_000, 400, 6));
+        assert_eq!(cache.thumbs_bytes(), 400);
+        let kept: Vec<usize> = (0..10).filter(|&i| hit(&cache, &rels[i])).collect();
+        assert_eq!(kept, vec![3, 7, 8, 9], "least recently used went first");
+        // Rows of deleted thumbs are gone, so lookups miss cleanly.
+        assert_eq!(cache.count(7).unwrap(), (4, 0));
+        assert!(!cache.thumb_path(7, &rels[0]).exists());
+    }
+
+    #[test]
+    fn evict_takes_starred_thumbs_last() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cache = Cache::open(dir.path()).unwrap();
+        let rels = ten_thumbs(&mut cache);
+        cache.set_star(7, &rels[0], true).unwrap();
+        cache.set_star(7, &rels[1], true).unwrap();
+        let thumbs = cache.thumbs_dir();
+        let r = cache.evict_to(&thumbs, 500, &none(), &mut go()).unwrap();
+        assert_eq!(r.after, 400);
+        let kept: Vec<usize> = (0..10).filter(|&i| hit(&cache, &rels[i])).collect();
+        assert_eq!(kept, vec![0, 1, 8, 9], "the stars survive");
+        // A cap below what they alone take: they go too, least recently used first.
+        let r = cache.evict_to(&thumbs, 150, &none(), &mut go()).unwrap();
+        assert_eq!(r.after, 100);
+        let kept: Vec<usize> = (0..10).filter(|&i| hit(&cache, &rels[i])).collect();
+        assert_eq!(kept, vec![1], "unstarred first, then starred by age");
+        assert_eq!(cache.star_count(7).unwrap(), 2, "the stars themselves stay");
+    }
+
+    #[test]
+    fn evict_deletes_orphan_thumbs_first_and_leaves_temp_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cache = Cache::open(dir.path()).unwrap();
+        let rels = ten_thumbs(&mut cache);
+        let drive = cache.thumbs_dir().join("00000007");
+        fs::write(drive.join("orphan.jpg"), [0u8; 100]).unwrap();
+        fs::write(drive.join("x.tmp-1"), [0u8; 100]).unwrap();
+        let thumbs = cache.thumbs_dir();
+        let r = cache.evict_to(&thumbs, 1_100, &none(), &mut go()).unwrap();
+        // 1,200 bytes, target 990: the orphan, then f0 and f1.
+        assert_eq!((r.before, r.after, r.removed), (1_200, 900, 3));
+        assert!(!drive.join("orphan.jpg").exists());
+        assert!(drive.join("x.tmp-1").exists());
+        assert!(!hit(&cache, &rels[0]) && !hit(&cache, &rels[1]) && hit(&cache, &rels[2]));
+    }
+
+    #[test]
+    fn evict_and_clear_refuse_a_directory_outside_the_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let victim = outside.path().join("00000007");
+        fs::create_dir_all(&victim).unwrap();
+        fs::write(victim.join("keep.jpg"), [1u8; 500]).unwrap();
+        let mut cache = Cache::open(dir.path()).unwrap();
+        ten_thumbs(&mut cache);
+        for target in [outside.path().to_path_buf(), victim.clone()] {
+            assert!(matches!(
+                cache.evict_to(&target, 0, &none(), &mut go()),
+                Err(CacheError::Refused(_))
+            ));
+            assert!(matches!(
+                cache.clear_thumbs(&target, &mut go()),
+                Err(CacheError::Refused(_))
+            ));
+        }
+        // A path that climbs out through `..` is caught after canonicalization.
+        let climbing = cache.thumbs_dir().join("..").join("..");
+        assert!(matches!(
+            cache.evict_to(&climbing, 0, &none(), &mut go()),
+            Err(CacheError::Refused(_))
+        ));
+        // The cache directory itself is not a thumbs directory either.
+        assert!(matches!(
+            cache.clear_thumbs(dir.path(), &mut go()),
+            Err(CacheError::Refused(_))
+        ));
+        assert!(
+            victim.join("keep.jpg").is_file(),
+            "nothing outside was touched"
+        );
+        assert_eq!(cache.thumbs_bytes(), 1_000, "nor inside");
+        assert_eq!(cache.count(7).unwrap(), (10, 0));
+    }
+
+    /// `mklink /J link target` (a junction needs no admin rights).
+    #[cfg(windows)]
+    fn junction(link: &Path, target: &Path) {
+        let ok = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(link)
+            .arg(target)
+            .output()
+            .unwrap()
+            .status
+            .success();
+        assert!(ok, "mklink /J failed");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn evict_and_clear_never_follow_a_junction() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        fs::write(outside.path().join("keep.jpg"), [1u8; 500]).unwrap();
+        let mut cache = Cache::open(dir.path()).unwrap();
+        let rels = ten_thumbs(&mut cache);
+        // A junction inside the thumbs folder, pointing outside: skipped, not followed.
+        junction(&cache.thumbs_dir().join("00000009"), outside.path());
+        let thumbs = cache.thumbs_dir();
+        let r = cache.evict_to(&thumbs, 0, &none(), &mut go()).unwrap();
+        assert_eq!((r.before, r.after, r.removed), (1_000, 0, 10));
+        cache.clear_thumbs(&thumbs, &mut go()).unwrap();
+        assert!(outside.path().join("keep.jpg").is_file());
+        assert!(!hit(&cache, &rels[0]));
+        // A thumbs path that is itself a junction is refused outright.
+        let linked = dir.path().join("linked");
+        junction(&linked, outside.path());
+        assert!(matches!(
+            cache.evict_to(&linked, 0, &none(), &mut go()),
+            Err(CacheError::Refused(_))
+        ));
+        assert!(matches!(
+            cache.clear_thumbs(&linked, &mut go()),
+            Err(CacheError::Refused(_))
+        ));
+        assert!(outside.path().join("keep.jpg").is_file());
+        let _ = fs::remove_dir(&linked);
+        let _ = fs::remove_dir(cache.thumbs_dir().join("00000009"));
+    }
+
+    #[test]
+    fn clear_deletes_thumbs_files_and_colors_but_keeps_stars_settings_and_hashes() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cache = Cache::open(dir.path()).unwrap();
+        let rels = ten_thumbs(&mut cache);
+        let t = UNIX_EPOCH + Duration::from_secs(5);
+        cache.set_star(7, &rels[0], true).unwrap();
+        cache.setting_set("cache_cap_gb", "8").unwrap();
+        cache.hash_store(7, &rels[0], 1, t, [4u8; 32]).unwrap();
+        cache.colors_store(7, &rels[0], 1, t, &slots(0.2)).unwrap();
+        let thumbs = cache.thumbs_dir();
+        let r = cache.clear_thumbs(&thumbs, &mut go()).unwrap();
+        assert_eq!((r.before, r.after, r.removed), (1_000, 0, 10));
+        assert_eq!(cache.thumbs_bytes(), 0);
+        assert!(
+            cache.thumbs_dir().is_dir(),
+            "the thumbs folder itself stays"
+        );
+        assert_eq!(cache.count(7).unwrap(), (0, 0));
+        assert_eq!(cache.colors_lookup(7, &rels[0], 1, t).unwrap(), None);
+        assert_eq!(cache.stars_for(7).unwrap(), vec![rels[0].clone()]);
+        assert_eq!(cache.setting_get("cache_cap_gb").as_deref(), Some("8"));
+        assert_eq!(
+            cache.hash_lookup(7, &rels[0], 1, t).unwrap(),
+            Some([4u8; 32])
+        );
+        assert!(!hit(&cache, &rels[0]));
+    }
+
+    #[test]
+    fn opening_an_index_without_last_used_adds_it_and_keeps_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir_all(dir.path().join("thumbs")).unwrap();
+        {
+            let raw = Connection::open(dir.path().join("index.sqlite")).unwrap();
+            raw.execute_batch(
+                "CREATE TABLE files (
+                    drive_serial INTEGER NOT NULL, rel_path TEXT NOT NULL, size INTEGER NOT NULL,
+                    modified_ns INTEGER NOT NULL,
+                    state TEXT NOT NULL CHECK (state IN ('ok', 'failed')),
+                    width INTEGER, height INTEGER, reason TEXT, updated_ns INTEGER NOT NULL,
+                    PRIMARY KEY (drive_serial, rel_path));
+                 INSERT INTO files VALUES (7, 'a.jpg', 10, 100000000000, 'failed', NULL, NULL, 'x', 1);",
+            )
+            .unwrap();
+            raw.pragma_update(None, "user_version", SCHEMA_VERSION)
+                .unwrap();
+            assert!(!has_last_used(&raw).unwrap());
+        }
+        let cache = Cache::open(dir.path()).unwrap();
+        assert!(has_last_used(&cache.db).unwrap());
+        assert_eq!(cache.count(7).unwrap(), (0, 1), "the row is kept");
+        let version: i64 = cache
+            .db
+            .pragma_query_value(None, "user_version", |r| r.get(0))
+            .unwrap();
+        assert_eq!(version, SCHEMA_VERSION, "no version bump");
+        drop(cache);
+        // A second open is a no-op.
+        let cache = Cache::open(dir.path()).unwrap();
+        assert_eq!(cache.count(7).unwrap(), (0, 1));
     }
 
     #[test]

@@ -328,6 +328,8 @@ try {
     while (-not (Test-Path -LiteralPath $copied) -and $sw.Elapsed.TotalSeconds -lt 15) { Start-Sleep -Milliseconds 100 }
     $jpgs = @(Get-ChildItem -LiteralPath $target -File -ErrorAction SilentlyContinue)
     if (Test-Path -LiteralPath $copied) {
+        # Timing: milliseconds from mouse release to the file showing up in the target folder.
+        Write-Host ("timing: release to file appearing {0:N0} ms; size at that moment {1} of {2} bytes" -f $sw.Elapsed.TotalMilliseconds, (Get-Item -LiteralPath $copied).Length, $srcSize)
         # Explorer creates the copy at full size at once and fills it in, so wait until it lets go
         # of the file (an exclusive open succeeds), then compare the size and the last 64 KiB.
         $done = $false
