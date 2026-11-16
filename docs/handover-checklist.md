@@ -99,6 +99,8 @@ The app copies the file out of the drive on drop; the original is untouched. Che
 
 All on the 4 TB SanDisk (F:), release build unless noted, with the app reading the drive but never writing to it. These are measurements on one laptop on one day, not promises.
 
+Re-run on the final build with F: attached on 2026-11-15, all passing: colour search 8 to 57 ms (median 11, 8 queries; palette 10 ms; 10,000-photo index in about 110 s from empty), duplicate check 135.9 s with the same 2,766 groups and 301,970,458,302 bytes, the same Compare numbers, and one drag of the same video clip from the app into Explorer (file complete 1.0 s after release, original intact).
+
 | What | Number | Source |
 |---|---|---|
 | First project's pictures after clicking a card (open to first picture request) | 254 ms | project-stars.ps1 on F:, 2026-11-12 |
@@ -116,7 +118,6 @@ All on the 4 TB SanDisk (F:), release build unless noted, with the app reading t
 
 ## Not yet verified by anyone
 
-- The Colors and in-app drag acceptance scripts were last run on the real drive before the tray and settings work was added. Re-run them with F: attached (`just accept-colors` and `just accept-dragout-app`). Both passed on a stand-in drive after that work, and the in-app drag passed 3 of 3 on the stand-in on 2026-11-12.
 - A physical USB SSD, SD card or CFexpress reader plugged in or pulled out. All plug-in checks so far used a Windows drive-letter mapping (`subst`), which sends the same Windows notice but is not hardware.
 - Start with Windows through a real sign-out and sign-in. The checks confirmed the registry entry is written and removed, and that the app launched with the `--background` flag stays windowless.
 - Clicking the tray icon and its menu items. The mapping from clicks to actions is tested in code; the clicks themselves were never scripted.
