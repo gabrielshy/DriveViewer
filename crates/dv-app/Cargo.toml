@@ -13,6 +13,7 @@ path = "src/main.rs"
 
 [dependencies]
 rune = { workspace = true }
+rune-kit = { workspace = true }
 dv-scan = { path = "../dv-scan" }
 dv-drives = { path = "../dv-drives" }
 dv-preview = { path = "../dv-preview" }

@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use dv_preview::{ColorSlot, SLOTS};
 use dv_scan::{FileEntry, FileKind, Project};
 use rune::{Drag, El, ScrollSpec, SurfaceFit, Tx, col, el, row, text};
+use rune_kit::ScrollBar;
 
 use crate::format;
 use crate::project::{ProjectModel, shot_label};
@@ -526,7 +527,8 @@ pub fn project(s: &State) -> El {
             })
             .grow(1.0)
             .min_w(0.0)
-            .h_full(),
+            .h_full()
+            .scroll_bar_styled(super::scroll_bar_style()),
         )
         .child(info_rail(m))
 }

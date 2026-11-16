@@ -11,6 +11,7 @@ pub mod starred;
 pub mod storage;
 
 use rune::{Color, Cx, El, ScrollSpec, col, row, text};
+use rune_kit::{ScrollBar, ScrollBarStyle};
 
 use crate::project::View;
 use crate::state::State;
@@ -60,6 +61,16 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         )
 }
 
+/// The scroll bar every scrolling screen wears: a pill over the page's right edge, shown while
+/// the pointer is over the page and the content overflows. Drag it, or press the track to page.
+pub fn scroll_bar_style() -> ScrollBarStyle {
+    let p = crate::theme::palette();
+    ScrollBarStyle::native(p.scroll_thumb, p.muted)
+        .inside()
+        .width(6.0)
+        .hover_width(10.0)
+}
+
 /// The content area's screen for `s.view`. The Project screen scrolls inside itself, beside
 /// its fixed details rail; the others scroll whole.
 fn screen(s: &State) -> El {
@@ -69,6 +80,7 @@ fn screen(s: &State) -> El {
         })
         .grow(1.0)
         .min_h(0.0)
+        .scroll_bar_styled(scroll_bar_style())
     };
     let body = match &s.view {
         View::Project { .. } => match s.project {

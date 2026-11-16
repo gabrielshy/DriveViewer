@@ -9,6 +9,7 @@ license = "MIT"
 
 [workspace.dependencies]
 rune = { git = "https://github.com/anomalyco/rune", rev = "40c0aefa73e6b6d86a835fcd5ae46523dd3879bb" }
+rune-kit = { git = "https://github.com/anomalyco/rune", rev = "40c0aefa73e6b6d86a835fcd5ae46523dd3879bb" }
 tempfile = "3"
 image = { version = "0.25", default-features = false, features = ["jpeg"] }
 rusqlite = { version = "0.41", features = ["bundled"] }

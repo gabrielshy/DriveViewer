@@ -53,6 +53,8 @@ pub struct Palette {
     /// Two neutral tones for the tiles that stand in for thumbnails until Milestone 2.
     pub tile_a: Color,
     pub tile_b: Color,
+    /// The scroll bar's thumb at rest; it turns `muted` under the pointer.
+    pub scroll_thumb: Color,
     /// The translucent dark fill of controls laid over a thumbnail (the star button).
     pub overlay: Color,
     /// The Storage treemap's dump-day cells that match a project: amber-tinted fill and outline.
@@ -78,6 +80,7 @@ pub fn palette() -> &'static Palette {
         accent_border: c("#4A3A22"),
         tile_a: c("#242424"),
         tile_b: c("#2A2A2A"),
+        scroll_thumb: c("#6A6763"),
         overlay: c("#161616").alpha(0.72),
         dump_fill: c("#4A4038"),
         dump_outline: c("#7A5A2A"),
