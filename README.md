@@ -1,6 +1,58 @@
 # DriveViewer
 
-DriveViewer is a Windows desktop app that shows what is on your photo and video drives without opening folders one by one. When you plug a drive in, every project folder appears as a small contact sheet of six pictures, and you can star favourites, see where the space went, search by colour and drag files out into other apps. It only ever reads from your drives; everything it remembers is kept on the laptop.
+A Windows desktop app that shows what is on a photo or video drive the moment you plug it in. Every project folder becomes a small contact sheet, so I can see my work instead of reading file names.
+
+![The Library screen: each project folder on the drive shown as a card with six pictures, its date, file counts and size](docs/screenshots/library.png)
+
+*My 4 TB working drive in the Library. The photos are blurred and the project names changed for this README; everything else is the app as it runs.*
+
+## Why I made it
+
+I'm a photographer and videographer. My work lives on external SSDs and camera cards, in folders named by date and job, full of files called `DSC04213.ARW` and `C8503.MP4`.
+
+That naming tells me nothing. To find a shoot I had to remember roughly when it was, open the folder in Explorer, wait for thumbnails that often never came for RAW files, and click through one folder at a time. Lightroom can show RAW files, but only after an import, and I don't want to import a whole drive just to look at it. Explorer shows video as a wall of identical icons.
+
+A few specific things kept costing me time:
+
+- **Finding a shoot by what it looks like.** I remember the pictures, not the date in the folder name.
+- **Knowing what is on a card before I format it.** I wanted to see at a glance whether a card dump had already made it into a project folder.
+- **Duplicates.** The same files end up in a "Dump" folder and again in the project folder, and a 4 TB drive fills up quietly.
+- **Getting files into the editor.** Once I find the clip or photo, I want to drag it straight into DaVinci Resolve, Lightroom, Photoshop or Canva.
+
+So the first goal was simple: plug in a drive and see everything on it, fast, without the app touching my files. The rest grew from there.
+
+## How I use it
+
+**1. Plug in a drive.** DriveViewer sits in the tray. When a drive or card shows up, the window opens and the drive is scanned. Each project folder appears as a card with six pictures from inside it, the shoot date, how many RAW, JPG and video files it holds, and its size. Folders are grouped the way I keep them on disk (for me: client work, gym footage, and raw card dumps).
+
+**2. Open a project.** Clicking a card shows everything in that folder as thumbnails, RAW files and video frames included, grouped by type, with camera details for the selected file.
+
+**3. Star the keepers.** I star the frames worth editing. Stars from every drive collect on one Starred screen, and they are also saved to a plain `stars.json` so they are readable without the app.
+
+**4. Check storage.** The Storage screen draws the drive as a size map, matches each card dump to the project it was copied into, and lists likely duplicate files with how much space they take. It only reports. Deleting is my job, in Explorer.
+
+**5. Search by color.** The Colors screen builds a palette from the photos on the drive. Clicking a color finds photos where it leads. I use it to pull a set that will sit well together, collect them in a tray at the bottom, and drag the set out.
+
+**6. Drag into the editor.** Any tile, or the whole tray, drags out of the window as real files, the same as dragging from Explorer. It is always a copy, never a move.
+
+## Rules I set for it
+
+- **It never writes to a drive it is viewing.** No thumbnails, no sidecar files, no database on the drive. Everything the app saves lives on the laptop.
+- **It never deletes or moves my files.**
+- **Previews come first.** It reads the small preview already stored inside each RAW file, so it does not decode RAW data. Six pictures per folder are loaded before anything else, so the whole drive is recognisable quickly and the rest fills in behind.
+
+## What it measured on my drive
+
+One laptop, one 4 TB SSD over USB, one day. These are measurements, not promises.
+
+| What | Result |
+|---|---|
+| Opening a project to its first thumbnails | about a quarter of a second |
+| Six pictures for every project on the drive, cache already built | under a second |
+| Six pictures for every project, first time ever | roughly half a minute, mostly the video frames |
+| Thumbnails for the rest of the photos, in the background | about 110 to 130 per second |
+| Color search after clicking a swatch | 8 to 57 ms, median 11 |
+| Duplicate check of the whole drive | a bit over 2 minutes |
 
 ## Run it
 
@@ -8,13 +60,15 @@ DriveViewer is a Windows desktop app that shows what is on your photo and video 
 cargo run --release -p dv-app
 ```
 
-The built program is `target\release\driveviewer.exe` (run `cargo build --release -p dv-app` once to create it). You can double-click that file or pin it to the taskbar. A debug build, from `cargo build -p dv-app`, is at `target\debug\driveviewer.exe` and is slower.
+The built program is `target\release\driveviewer.exe` (run `cargo build --release -p dv-app` once to create it). You can double-click that file or pin it to the taskbar.
 
 Requirements:
 
 - Windows 11.
-- ffmpeg on the PATH, if you want thumbnails for 10-bit video (the clips from the a7 IV in 10-bit modes). Without it, those clips may show no frame. Photos and RAW files do not need it.
-- A Rust toolchain to build it. There is no installer yet.
+- A Rust toolchain. The version is pinned in `rust-toolchain.toml`. There is no installer yet.
+- ffmpeg on the PATH if you want thumbnails for 10-bit video (for example clips from a Sony a7 IV in its 10-bit modes). Photos and RAW files do not need it.
+
+It has been used with Sony `.ARW` RAW files, JPG, and MP4. Other cameras' RAW formats have not been tried.
 
 ## Start with Windows
 
@@ -57,3 +111,29 @@ DriveViewer never deletes anything. It tells you where the copies are; removing 
 - A real USB or SD card plug-in has only been tested through a Windows drive-letter mapping (`subst`), not with physical hardware, by the automated checks.
 - No installer and no proper icon file yet; the tray icon is drawn in code.
 - The thumbnail cache cap only removes previews of drives that are unplugged. Previews of drives plugged in right now are never removed, so they alone can take more than the cap; the Settings screen then says so.
+
+## How it is built
+
+DriveViewer is written in Rust. The interface uses [Rune](https://github.com/anomalyco/rune), a GPU UI library, pinned to one revision in `Cargo.toml`. The code is a workspace of small crates:
+
+| Crate | Job |
+|---|---|
+| `dv-app` | The window, screens, state and background workers |
+| `dv-scan` | Reading a drive's folders into projects, dates and file counts |
+| `dv-drives` | Noticing drives being plugged in and removed |
+| `dv-preview` | Embedded RAW previews, JPEG thumbnails, video frames, colors |
+| `dv-cache` | The thumbnail cache and the small SQLite database on the laptop |
+| `dv-dupes` | Finding likely duplicate files |
+| `dv-dragout` | Dragging files out of the window into other apps |
+
+`cargo test --workspace` runs the automated tests. The scripts in `tests/acceptance` run the built app against a drive, and `docs/handover-checklist.md` lists the checks that need a person: real hardware, the tray, and drops into other apps.
+
+I built this with [Claude Code](https://claude.com/claude-code). The planning notes it worked from are in `docs/superpowers`.
+
+## What is next
+
+I also shoot photo and video at powerlifting meets, where one day can produce several thousand photos of many different lifters. I am working on a meet-day mode: copy the card with verification, stack bursts and pre-pick the sharpest frame, group photos by lifter, ask me only about the uncertain ones, and hand names and picks to Lightroom. It is not in this repository yet.
+
+## License
+
+MIT. See `LICENSE`. The bundled IBM Plex fonts are under the SIL Open Font License (`assets/fonts/OFL.txt`).

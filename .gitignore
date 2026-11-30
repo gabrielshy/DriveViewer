@@ -8,3 +8,4 @@ target/
 tests/acceptance/project-stars.json
 .frugal-fable/
 tests/acceptance/*.json
+!docs/screenshots/*.png
